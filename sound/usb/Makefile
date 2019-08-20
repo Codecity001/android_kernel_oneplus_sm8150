@@ -16,6 +16,7 @@ snd-usb-audio-objs := 	card.o \
 			proc.o \
 			quirks.o \
 			stream.o \
+			validate.o \
 			badd.o
 
 snd-usbmidi-lib-objs := midi.o
