@@ -28,6 +28,7 @@
 #include <asm/cacheflush.h>
 #include <asm/cpufeature.h>
 #include <asm/debug-monitors.h>
+#include <asm/extable.h>
 #include <asm/set_memory.h>
 
 #include "bpf_jit.h"
@@ -71,11 +72,13 @@ struct jit_ctx {
 	int *offset;
 	__le32 *image;
 	u32 stack_size;
+	u32 exentry_idx;
+	int image_insns;
 };
 
 static inline void emit(const u32 insn, struct jit_ctx *ctx)
 {
-	if (ctx->image != NULL)
+	if (ctx->image && ctx->idx < ctx->image_insns)
 		ctx->image[ctx->idx] = cpu_to_le32(insn);
 
 	ctx->idx++;
@@ -391,6 +394,30 @@ static int emit_atomic_fetch(const struct bpf_insn *insn, u8 addr,
 	emit(A64_COMP_BRANCH(0, status, (loop - ctx->idx) * 4, NONZERO), ctx);
 	emit(A64_DMB_ISH, ctx);
 	emit(A64_MOV(1, result, old), ctx);
+	return 0;
+}
+
+/* This arm64 tree has two relative offsets per exception entry.
+ * Skip a zeroing instruction on success and resume at it on a fault.
+ */
+static int emit_probe_fixup(struct jit_ctx *ctx, u8 dst)
+{
+	struct bpf_prog_aux *aux = ctx->prog->aux;
+	struct exception_table_entry *ex;
+	long pc;
+
+	if (ctx->image) {
+		if (!aux->extable || ctx->idx > ctx->image_insns ||
+		    ctx->exentry_idx >= aux->num_exentries)
+			return -EINVAL;
+		ex = &aux->extable[ctx->exentry_idx++];
+		pc = (long)&ctx->image[ctx->idx - 1];
+		ex->insn = pc - (long)&ex->insn;
+		ex->fixup = pc + 2 * sizeof(u32) - (long)&ex->fixup;
+	}
+
+	emit(A64_B(2), ctx);
+	emit(A64_MOVZ(1, dst, 0, 0), ctx);
 	return 0;
 }
 
@@ -730,6 +757,10 @@ emit_cond_jmp:
 	case BPF_LDX | BPF_MEM | BPF_H:
 	case BPF_LDX | BPF_MEM | BPF_B:
 	case BPF_LDX | BPF_MEM | BPF_DW:
+	case BPF_LDX | BPF_PROBE_MEM | BPF_W:
+	case BPF_LDX | BPF_PROBE_MEM | BPF_H:
+	case BPF_LDX | BPF_PROBE_MEM | BPF_B:
+	case BPF_LDX | BPF_PROBE_MEM | BPF_DW:
 		emit_a64_mov_i(1, tmp, off, ctx);
 		switch (BPF_SIZE(code)) {
 		case BPF_W:
@@ -745,6 +776,8 @@ emit_cond_jmp:
 			emit(A64_LDR64(dst, src, tmp), ctx);
 			break;
 		}
+		if (BPF_MODE(code) == BPF_PROBE_MEM)
+			return emit_probe_fixup(ctx, dst);
 		break;
 
 	/* speculation barrier */
@@ -962,6 +995,7 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_prog *prog)
 	bool extra_pass = false;
 	struct jit_ctx ctx;
 	int image_size;
+	size_t alloc_size;
 	u8 *image_ptr;
 
 	if (!prog->jit_requested)
@@ -1020,9 +1054,16 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_prog *prog)
 	ctx.epilogue_offset = ctx.idx;
 	build_epilogue(&ctx, was_classic);
 
-	/* Now we know the actual image size. */
+	/* Keep exception data out of jited_len and the instruction dump. */
 	image_size = sizeof(u32) * ctx.idx;
-	header = bpf_jit_binary_alloc(image_size, &image_ptr,
+	alloc_size = size_add(image_size, array_size(prog->aux->num_exentries,
+						     sizeof(*prog->aux->extable)));
+	if (alloc_size > BPF_JIT_REGION_SIZE ||
+	    (prog->aux->num_exentries && !bpf_capable())) {
+		prog = orig_prog;
+		goto out_off;
+	}
+	header = bpf_jit_binary_alloc(alloc_size, &image_ptr,
 				      sizeof(u32), jit_fill_hole);
 	if (header == NULL) {
 		prog = orig_prog;
@@ -1031,26 +1072,27 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_prog *prog)
 
 	/* 2. Now, the actual pass. */
 
+	ctx.image_insns = ctx.idx;
 	ctx.image = (__le32 *)image_ptr;
+	if (prog->aux->num_exentries)
+		prog->aux->extable = (void *)(image_ptr + image_size);
 skip_init_ctx:
 	ctx.idx = 0;
+	ctx.exentry_idx = 0;
 
-	build_prologue(&ctx);
-
-	if (build_body(&ctx)) {
-		bpf_jit_binary_free(header);
-		prog = orig_prog;
-		goto out_off;
-	}
+	if (build_prologue(&ctx) || build_body(&ctx))
+		goto out_free;
 
 	build_epilogue(&ctx, was_classic);
 
 	/* 3. Extra pass to validate JITed code. */
-	if (validate_code(&ctx)) {
-		bpf_jit_binary_free(header);
-		prog = orig_prog;
-		goto out_off;
+	if (ctx.idx != ctx.image_insns) {
+		pr_err_once("JIT size mismatch: %d != %d\n",
+			    ctx.idx, ctx.image_insns);
+		goto out_free;
 	}
+	if (ctx.exentry_idx != prog->aux->num_exentries || validate_code(&ctx))
+		goto out_free;
 
 	/* And we're done. */
 	if (bpf_jit_enable > 1)
@@ -1059,14 +1101,6 @@ skip_init_ctx:
 	bpf_flush_icache(header, ctx.image + ctx.idx);
 
 	if (!prog->is_func || extra_pass) {
-		if (extra_pass && ctx.idx != jit_data->ctx.idx) {
-			pr_err_once("multi-func JIT bug %d != %d\n",
-				    ctx.idx, jit_data->ctx.idx);
-			bpf_jit_binary_free(header);
-			prog->bpf_func = NULL;
-			prog->jited = 0;
-			goto out_off;
-		}
 		bpf_jit_binary_lock_ro(header);
 	} else {
 		jit_data->ctx = ctx;
@@ -1088,6 +1122,17 @@ out:
 		bpf_jit_prog_release_other(prog, prog == orig_prog ?
 					   tmp : orig_prog);
 	return prog;
+
+out_free:
+	bpf_jit_binary_free(header);
+	prog->aux->extable = NULL;
+	if (extra_pass) {
+		prog->bpf_func = NULL;
+		prog->jited = 0;
+		prog->jited_len = 0;
+	}
+	prog = orig_prog;
+	goto out_off;
 }
 
 void *bpf_jit_alloc_exec(unsigned long size)
