@@ -153,7 +153,19 @@ void print_bpf_insn(const struct bpf_insn_cbs *cbs,
 				bpf_ldst_string[BPF_SIZE(insn->code) >> 3],
 				insn->dst_reg,
 				insn->off, insn->src_reg);
-		else if (BPF_MODE(insn->code) == BPF_XADD)
+		else if (BPF_MODE(insn->code) == BPF_ATOMIC &&
+			 insn->imm == BPF_CMPXCHG)
+			verbose(cbs->private_data,
+				"(%02x) r0 = atomic64_cmpxchg((u64 *)(r%d %+d), r0, r%d)\n",
+				insn->code, insn->dst_reg, insn->off, insn->src_reg);
+		else if (BPF_MODE(insn->code) == BPF_ATOMIC &&
+			 (insn->imm == BPF_XCHG || insn->imm == (BPF_ADD | BPF_FETCH)))
+			verbose(cbs->private_data,
+				"(%02x) r%d = atomic64_%s((u64 *)(r%d %+d), r%d)\n",
+				insn->code, insn->src_reg,
+				insn->imm == BPF_XCHG ? "xchg" : "fetch_add",
+				insn->dst_reg, insn->off, insn->src_reg);
+		else if (BPF_MODE(insn->code) == BPF_ATOMIC && insn->imm == BPF_ADD)
 			verbose(cbs->private_data, "(%02x) lock *(%s *)(r%d %+d) += r%d\n",
 				insn->code,
 				bpf_ldst_string[BPF_SIZE(insn->code) >> 3],
