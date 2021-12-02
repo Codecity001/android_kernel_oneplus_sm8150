@@ -554,6 +554,11 @@ ssize_t fuse_simple_request(struct fuse_conn *fc, struct fuse_args *args)
 	struct fuse_req *req;
 	ssize_t ret;
 
+	if (WARN_ON_ONCE(args->in.numargs > ARRAY_SIZE(args->in.args) ||
+			 args->out.numargs > ARRAY_SIZE(args->out.args) ||
+			 (args->out.argvar && !args->out.numargs)))
+		return -EINVAL;
+
 	req = fuse_get_req(fc, 0);
 	if (IS_ERR(req))
 		return PTR_ERR(req);
@@ -562,6 +567,10 @@ ssize_t fuse_simple_request(struct fuse_conn *fc, struct fuse_args *args)
 	fuse_adjust_compat(fc, args);
 
 	req->in.h.opcode = args->in.h.opcode;
+#ifdef CONFIG_FUSE_BPF
+	req->bpf_entry = args->bpf_entry;
+	req->in.h.error_in = args->in.h.error_in;
+#endif
 	req->in.h.nodeid = args->in.h.nodeid;
 	req->in.numargs = args->in.numargs;
 	memcpy(req->in.args, args->in.args,
@@ -572,10 +581,8 @@ ssize_t fuse_simple_request(struct fuse_conn *fc, struct fuse_args *args)
 	       args->out.numargs * sizeof(struct fuse_arg));
 	fuse_request_send(fc, req);
 	ret = req->out.h.error;
-	if (!ret && args->out.argvar) {
-		BUG_ON(args->out.numargs != 1);
-		ret = req->out.args[0].size;
-	}
+	if (!ret && args->out.argvar)
+		ret = req->out.args[args->out.numargs - 1].size;
 	fuse_put_request(fc, req);
 
 	return ret;
@@ -1956,11 +1963,24 @@ static ssize_t fuse_dev_do_write(struct fuse_dev *fud,
 		cs->move_pages = 0;
 
 	err = copy_out_args(cs, &req->out, nbytes);
-	if (req->in.h.opcode == FUSE_CANONICAL_PATH) {
-		char *path = (char *)req->out.args[0].value;
+#ifdef CONFIG_FUSE_BPF
+	/* Resolve descriptors in the replying daemon before its write returns. */
+	if (!err && !oh.error && req->bpf_entry && req->out.args[1].size) {
+		if (req->out.args[1].size != sizeof(req->bpf_entry->out))
+			err = -EINVAL;
+		else
+			err = fuse_bpf_capture(fc, req->bpf_entry,
+					       req->in.h.opcode & FUSE_POSTFILTER);
+	}
+#endif
+	if (!err && !oh.error && req->in.h.opcode == FUSE_CANONICAL_PATH) {
+		const char *path = req->out.args[0].value;
+		unsigned int len = req->out.args[0].size;
 
-		path[req->out.args[0].size - 1] = 0;
-		req->out.h.error = kern_path(path, 0, req->canonical_path);
+		if (!len || strnlen(path, len) != len - 1)
+			err = -EINVAL;
+		else
+			req->out.h.error = kern_path(path, 0, req->canonical_path);
 	}
 	fuse_copy_finish(cs);
 

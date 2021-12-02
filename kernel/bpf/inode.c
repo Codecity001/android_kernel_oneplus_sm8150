@@ -793,6 +793,49 @@ static struct file_system_type bpf_fs_type = {
 	.kill_sb	= kill_litter_super,
 };
 
+#ifdef CONFIG_FUSE_BPF
+/* Android's loader pins fuseMedia at the bpffs root, then sets its
+ * mode and group. A different FUSE program must not change vold's mounts.
+ */
+static void check_fuse_media(struct super_block *sb, void *data)
+{
+	static const char pin[] = "prog_fuseMedia_fuse_media";
+	struct qstr name = QSTR_INIT(pin, sizeof(pin) - 1);
+	bool *ready = data;
+	struct dentry *entry;
+	struct inode *inode;
+
+	if (*ready)
+		return;
+	entry = d_hash_and_lookup(sb->s_root, &name);
+	if (IS_ERR_OR_NULL(entry))
+		return;
+
+	spin_lock(&entry->d_lock);
+	inode = d_inode(entry);
+	if (inode && inode->i_op == &bpf_prog_iops && !d_unhashed(entry) &&
+	    entry->d_parent == sb->s_root && !strcmp(entry->d_name.name, pin)) {
+		struct bpf_prog *prog = inode->i_private;
+
+		/* AID_MEDIA_RW from android_filesystem_config.h */
+		*ready = prog->type == BPF_PROG_TYPE_FUSE &&
+			 uid_eq(inode->i_uid, GLOBAL_ROOT_UID) &&
+			 gid_eq(inode->i_gid, KGIDT_INIT(1023)) &&
+			 (inode->i_mode & 0777) == 0440;
+	}
+	spin_unlock(&entry->d_lock);
+	dput(entry);
+}
+
+bool bpf_fuse_is_pinned(void)
+{
+	bool ready = false;
+
+	iterate_supers_type(&bpf_fs_type, check_fuse_media, &ready);
+	return ready;
+}
+#endif
+
 static int __init bpf_init(void)
 {
 	int ret;

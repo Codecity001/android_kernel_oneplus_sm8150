@@ -17,6 +17,9 @@
 #include <linux/idr.h>
 #include <linux/sort.h>
 #include <linux/bpf_verifier.h>
+#ifdef CONFIG_FUSE_BPF
+#include <linux/fuse.h>
+#endif
 #include <linux/btf.h>
 #include <linux/btf_ids.h>
 #include <linux/skmsg.h>

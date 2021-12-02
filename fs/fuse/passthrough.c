@@ -13,6 +13,7 @@
 struct fuse_aio_req {
 	struct kiocb iocb;
 	struct kiocb *iocb_fuse;
+	refcount_t refs;
 };
 
 static inline void kiocb_clone(struct kiocb *kiocb, struct kiocb *kiocb_src,
@@ -20,7 +21,8 @@ static inline void kiocb_clone(struct kiocb *kiocb, struct kiocb *kiocb_src,
 {
 	*kiocb = (struct kiocb){
 		.ki_filp = filp,
-		.ki_flags = kiocb_src->ki_flags,
+		/* The clone is not embedded in an aio_kiocb. */
+		.ki_flags = kiocb_src->ki_flags & ~(IOCB_AIO_RW | IOCB_EVENTFD),
 		.ki_hint = kiocb_src->ki_hint,
 		.ki_pos = kiocb_src->ki_pos,
 	};
@@ -57,6 +59,12 @@ static void fuse_copyattr(struct file *dst_file, struct file *src_file)
 	i_size_write(dst, i_size_read(src));
 }
 
+static void fuse_aio_put(struct fuse_aio_req *req, unsigned int refs)
+{
+	if (refcount_sub_and_test(refs, &req->refs))
+		kfree(req);
+}
+
 static void fuse_aio_cleanup_handler(struct fuse_aio_req *aio_req)
 {
 	struct kiocb *iocb = &aio_req->iocb;
@@ -70,7 +78,6 @@ static void fuse_aio_cleanup_handler(struct fuse_aio_req *aio_req)
 	}
 
 	iocb_fuse->ki_pos = iocb->ki_pos;
-	kfree(aio_req);
 }
 
 static void fuse_aio_rw_complete(struct kiocb *iocb, long res, long res2)
@@ -80,7 +87,40 @@ static void fuse_aio_rw_complete(struct kiocb *iocb, long res, long res2)
 	struct kiocb *iocb_fuse = aio_req->iocb_fuse;
 
 	fuse_aio_cleanup_handler(aio_req);
+	fuse_aio_put(aio_req, 1);
 	iocb_fuse->ki_complete(iocb_fuse, res, res2);
+}
+
+ssize_t fuse_lower_aio(struct kiocb *iocb, struct file *lower,
+		       struct iov_iter *iter, bool write)
+{
+	struct fuse_aio_req *req;
+	ssize_t ret;
+
+	req = kmalloc(sizeof(*req), GFP_KERNEL);
+	if (!req)
+		return -ENOMEM;
+	/* Completion can run before the lower iterator returns. */
+	refcount_set(&req->refs, 2);
+	req->iocb_fuse = iocb;
+	kiocb_clone(&req->iocb, iocb, lower);
+	req->iocb.ki_complete = fuse_aio_rw_complete;
+	if (write) {
+		file_start_write(lower);
+		__sb_writers_release(file_inode(lower)->i_sb, SB_FREEZE_WRITE);
+		req->iocb.ki_flags |= IOCB_WRITE;
+		ret = call_write_iter(lower, &req->iocb, iter);
+	} else {
+		req->iocb.ki_flags &= ~IOCB_WRITE;
+		ret = call_read_iter(lower, &req->iocb, iter);
+	}
+	if (ret == -EIOCBQUEUED) {
+		fuse_aio_put(req, 1);
+	} else {
+		fuse_aio_cleanup_handler(req);
+		fuse_aio_put(req, 2);
+	}
+	return ret;
 }
 
 ssize_t fuse_passthrough_read_iter(struct kiocb *iocb_fuse,
@@ -101,22 +141,8 @@ ssize_t fuse_passthrough_read_iter(struct kiocb *iocb_fuse,
 				    iocb_to_rw_flags(iocb_fuse->ki_flags,
 						     PASSTHROUGH_IOCB_MASK));
 	} else {
-		struct fuse_aio_req *aio_req;
-
-		aio_req = kmalloc(sizeof(struct fuse_aio_req), GFP_KERNEL);
-		if (!aio_req) {
-			ret = -ENOMEM;
-			goto out;
-		}
-
-		aio_req->iocb_fuse = iocb_fuse;
-		kiocb_clone(&aio_req->iocb, iocb_fuse, passthrough_filp);
-		aio_req->iocb.ki_complete = fuse_aio_rw_complete;
-		ret = call_read_iter(passthrough_filp, &aio_req->iocb, iter);
-		if (ret != -EIOCBQUEUED)
-			fuse_aio_cleanup_handler(aio_req);
+		ret = fuse_lower_aio(iocb_fuse, passthrough_filp, iter, false);
 	}
-out:
 	revert_creds(old_cred);
 
 	fuse_file_accessed(fuse_filp, passthrough_filp);
@@ -133,7 +159,6 @@ ssize_t fuse_passthrough_write_iter(struct kiocb *iocb_fuse,
 	struct fuse_file *ff = fuse_filp->private_data;
 	struct inode *fuse_inode = file_inode(fuse_filp);
 	struct file *passthrough_filp = ff->passthrough.filp;
-	struct inode *passthrough_inode = file_inode(passthrough_filp);
 
 	if (!iov_iter_count(iter))
 		return 0;
@@ -152,25 +177,8 @@ ssize_t fuse_passthrough_write_iter(struct kiocb *iocb_fuse,
 		if (ret > 0)
 			fuse_copyattr(fuse_filp, passthrough_filp);
 	} else {
-		struct fuse_aio_req *aio_req;
-
-		aio_req = kmalloc(sizeof(struct fuse_aio_req), GFP_KERNEL);
-		if (!aio_req) {
-			ret = -ENOMEM;
-			goto out;
-		}
-
-		file_start_write(passthrough_filp);
-		__sb_writers_release(passthrough_inode->i_sb, SB_FREEZE_WRITE);
-
-		aio_req->iocb_fuse = iocb_fuse;
-		kiocb_clone(&aio_req->iocb, iocb_fuse, passthrough_filp);
-		aio_req->iocb.ki_complete = fuse_aio_rw_complete;
-		ret = call_write_iter(passthrough_filp, &aio_req->iocb, iter);
-		if (ret != -EIOCBQUEUED)
-			fuse_aio_cleanup_handler(aio_req);
+		ret = fuse_lower_aio(iocb_fuse, passthrough_filp, iter, true);
 	}
-out:
 	revert_creds(old_cred);
 	inode_unlock(fuse_inode);
 

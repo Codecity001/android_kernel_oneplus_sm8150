@@ -104,20 +104,100 @@ static int fuse_verify_xattr_list(char *list, size_t size)
 	return origsize;
 }
 
-ssize_t fuse_listxattr(struct dentry *entry, char *list, size_t size)
+#ifdef CONFIG_FUSE_BPF
+static ssize_t daemon_listxattr(struct inode *inode, char *list, size_t size);
+
+static ssize_t backing_getxattr(struct inode *inode, const char *name,
+				void *value, size_t size)
 {
-	struct inode *inode = d_inode(entry);
+	struct dentry *lower = get_fuse_inode(inode)->lower.dentry;
+	struct fuse_getxattr_in in = { .size = size };
+	struct fuse_getxattr_out out = {};
+	struct fuse_args args = {};
+	ssize_t ret;
+	int post;
+
+	if (!fuse_allow_current_process(get_fuse_conn(inode)))
+		return -EACCES;
+	if (!get_fuse_conn(inode)->backing_root ||
+	    (name && strncmp(name, XATTR_USER_PREFIX, XATTR_USER_PREFIX_LEN)))
+		return -EOPNOTSUPP;
+	args.in.h.opcode = name ? FUSE_GETXATTR : FUSE_LISTXATTR;
+	args.in.numargs = name ? 2 : 1;
+	args.in.args[0] = (struct fuse_in_arg) { sizeof(in), &in };
+	if (name)
+		args.in.args[1] = (struct fuse_in_arg) { strlen(name) + 1, name };
+	args.out.argvar = !!size;
+	post = fuse_bpf_before(inode, &args);
+	if (post < 0)
+		return post;
+	if (post == FUSE_BPF_DAEMON)
+		return name ? fuse_getxattr(inode, name, value, size) :
+			      daemon_listxattr(inode, value, size);
+	ret = name ? vfs_getxattr(lower, name, value, size) :
+		     vfs_listxattr(lower, value, size);
+	if (ret < 0 || !post)
+		return ret;
+	if (size) {
+		if (ret > size)
+			return -EIO;
+		return fuse_bpf_finish(inode, &args, post, 0, value, ret);
+	}
+	out.size = ret;
+	ret = fuse_bpf_finish(inode, &args, post, 0, &out, sizeof(out));
+	if (ret)
+		return ret;
+	return min_t(size_t, out.size, name ? XATTR_SIZE_MAX : XATTR_LIST_MAX);
+}
+
+static int backing_setxattr(struct inode *inode, const char *name,
+			    const void *value, size_t size, int flags)
+{
+	struct path *path = &get_fuse_inode(inode)->lower;
+	struct fuse_setxattr_in in = { .size = size, .flags = flags };
+	struct fuse_in_arg key = { strlen(name) + 1, name };
+	struct fuse_args args = {};
+	int post, err;
+
+	if (!fuse_allow_current_process(get_fuse_conn(inode)))
+		return -EACCES;
+	if (!get_fuse_conn(inode)->backing_root ||
+	    strncmp(name, XATTR_USER_PREFIX, XATTR_USER_PREFIX_LEN))
+		return -EOPNOTSUPP;
+	if (value) {
+		args.in.h.opcode = FUSE_SETXATTR;
+		args.in.numargs = 3;
+		args.in.args[0] = (struct fuse_in_arg) { sizeof(in), &in };
+		args.in.args[1] = key;
+		args.in.args[2] = (struct fuse_in_arg) { size, value };
+	} else {
+		args.in.h.opcode = FUSE_REMOVEXATTR;
+		args.in.numargs = 1;
+		args.in.args[0] = key;
+	}
+	post = fuse_bpf_before(inode, &args);
+	if (post < 0)
+		return post;
+	if (post == FUSE_BPF_DAEMON)
+		return value ? fuse_setxattr(inode, name, value, size, flags) :
+			       fuse_removexattr(inode, name);
+	err = mnt_want_write(path->mnt);
+	if (!err) {
+		err = value ? vfs_setxattr(path->dentry, name, value, size, flags) :
+			      vfs_removexattr(path->dentry, name);
+		mnt_drop_write(path->mnt);
+	}
+	return post ? fuse_bpf_after(inode, &args, err) : err;
+}
+#endif
+
+static ssize_t daemon_listxattr(struct inode *inode, char *list, size_t size)
+{
 	struct fuse_conn *fc = get_fuse_conn(inode);
 	FUSE_ARGS(args);
 	struct fuse_getxattr_in inarg;
 	struct fuse_getxattr_out outarg;
 	ssize_t ret;
-
-	if (fuse_is_bad(inode))
-		return -EIO;
-
-	if (!fuse_allow_current_process(fc))
-		return -EACCES;
 
 	if (fc->no_listxattr)
 		return -EOPNOTSUPP;
@@ -149,6 +229,26 @@ ssize_t fuse_listxattr(struct dentry *entry, char *list, size_t size)
 		ret = -EOPNOTSUPP;
 	}
 	return ret;
+}
+
+ssize_t fuse_listxattr(struct dentry *entry, char *list, size_t size)
+{
+	struct inode *inode = d_inode(entry);
+
+	if (fuse_is_bad(inode))
+		return -EIO;
+	if (!fuse_allow_current_process(get_fuse_conn(inode)))
+		return -EACCES;
+#ifdef CONFIG_FUSE_BPF
+	if (fuse_backed(inode)) {
+		ssize_t ret = backing_getxattr(inode, NULL, list, size);
+
+		if (ret > 0 && size)
+			return fuse_verify_xattr_list(list, ret);
+		return ret;
+	}
+#endif
+	return daemon_listxattr(inode, list, size);
 }
 
 int fuse_removexattr(struct inode *inode, const char *name)
@@ -184,6 +284,10 @@ static int fuse_xattr_get(const struct xattr_handler *handler,
 	if (fuse_is_bad(inode))
 		return -EIO;
 
+#ifdef CONFIG_FUSE_BPF
+	if (fuse_backed(inode))
+		return backing_getxattr(inode, name, value, size);
+#endif
 	return fuse_getxattr(inode, name, value, size);
 }
 
@@ -195,6 +299,10 @@ static int fuse_xattr_set(const struct xattr_handler *handler,
 	if (fuse_is_bad(inode))
 		return -EIO;
 
+#ifdef CONFIG_FUSE_BPF
+	if (fuse_backed(inode))
+		return backing_setxattr(inode, name, value, size, flags);
+#endif
 	if (!value)
 		return fuse_removexattr(inode, name);
 

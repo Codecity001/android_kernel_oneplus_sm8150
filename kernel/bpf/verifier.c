@@ -10,6 +10,9 @@
 #include <linux/bpf.h>
 #include <linux/btf.h>
 #include <linux/bpf_verifier.h>
+#ifdef CONFIG_FUSE_BPF
+#include <linux/fuse.h>
+#endif
 #include <linux/filter.h>
 #include <net/netlink.h>
 #include <linux/file.h>
@@ -3688,6 +3691,12 @@ static int check_buffer_access(struct bpf_verifier_env *env,
 	if (err)
 		return err;
 
+#ifdef CONFIG_FUSE_BPF
+	/* FUSE supplies fixed, initialized scratch buffers to every filter. */
+	if (env->prog->type == BPF_PROG_TYPE_FUSE &&
+	    (u64)off + size > FUSE_BPF_ARG_SIZE)
+		return -EACCES;
+#endif
 	if (off + size > *max_access)
 		*max_access = off + size;
 

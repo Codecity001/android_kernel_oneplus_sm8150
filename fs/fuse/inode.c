@@ -8,6 +8,9 @@
 
 #include "fuse_i.h"
 
+#ifdef CONFIG_FUSE_BPF
+#include <linux/bpf.h>
+#endif
 #include <linux/pagemap.h>
 #include <linux/slab.h>
 #include <linux/file.h>
@@ -60,6 +63,10 @@ MODULE_PARM_DESC(max_user_congthresh,
 #define FUSE_DEFAULT_CONGESTION_THRESHOLD (FUSE_DEFAULT_MAX_BACKGROUND * 3 / 4)
 
 struct fuse_mount_data {
+#ifdef CONFIG_FUSE_BPF
+	int root_dir;
+	int root_bpf;
+#endif
 	int fd;
 	unsigned rootmode;
 	kuid_t user_id;
@@ -92,6 +99,10 @@ static struct inode *fuse_alloc_inode(struct super_block *sb)
 	fi->i_time = 0;
 	fi->nodeid = 0;
 	fi->nlookup = 0;
+#ifdef CONFIG_FUSE_BPF
+	fi->lower = (struct path) {};
+	fi->bpf = NULL;
+#endif
 	fi->attr_version = 0;
 	fi->writectr = 0;
 	fi->orig_ino = 0;
@@ -130,6 +141,13 @@ static void fuse_evict_inode(struct inode *inode)
 {
 	truncate_inode_pages_final(&inode->i_data);
 	clear_inode(inode);
+#ifdef CONFIG_FUSE_BPF
+	if (fuse_backed(inode) || get_fuse_inode(inode)->bpf) {
+		fuse_bpf_evict(get_fuse_inode(inode));
+		if (!get_fuse_inode(inode)->nlookup)
+			return;
+	}
+#endif
 	if (inode->i_sb->s_flags & MS_ACTIVE) {
 		struct fuse_conn *fc = get_fuse_conn(inode);
 		struct fuse_inode *fi = get_fuse_inode(inode);
@@ -288,10 +306,7 @@ static void fuse_init_inode(struct inode *inode, struct fuse_attr *attr)
 int fuse_inode_eq(struct inode *inode, void *_nodeidp)
 {
 	u64 nodeid = *(u64 *) _nodeidp;
-	if (get_node_id(inode) == nodeid)
-		return 1;
-	else
-		return 0;
+	return !fuse_backed(inode) && get_node_id(inode) == nodeid;
 }
 
 static int fuse_inode_set(struct inode *inode, void *_nodeidp)
@@ -441,6 +456,38 @@ static int fuse_statfs(struct dentry *dentry, struct kstatfs *buf)
 		return 0;
 	}
 
+#ifdef CONFIG_FUSE_BPF
+	if (fuse_backed(d_inode(dentry))) {
+		struct inode *inode = d_inode(dentry);
+		int post = fuse_bpf_begin(inode, &args, FUSE_STATFS, NULL, 0);
+
+		if (post < 0)
+			return post;
+		if (post == FUSE_BPF_DAEMON)
+			goto daemon;
+		err = vfs_statfs(&get_fuse_inode(inode)->lower, buf);
+		if (!err)
+			buf->f_type = FUSE_SUPER_MAGIC;
+		if (!post)
+			return err;
+		memset(&outarg, 0, sizeof(outarg));
+		if (!err) {
+			outarg.st.blocks = buf->f_blocks;
+			outarg.st.bfree = buf->f_bfree;
+			outarg.st.bavail = buf->f_bavail;
+			outarg.st.files = buf->f_files;
+			outarg.st.ffree = buf->f_ffree;
+			outarg.st.bsize = buf->f_bsize;
+			outarg.st.namelen = buf->f_namelen;
+			outarg.st.frsize = buf->f_frsize;
+		}
+		err = fuse_bpf_finish(inode, &args, post, err, &outarg, sizeof(outarg));
+		if (!err)
+			convert_fuse_statfs(buf, &outarg.st);
+		return err;
+	}
+daemon:
+#endif
 	memset(&outarg, 0, sizeof(outarg));
 	args.in.numargs = 0;
 	args.in.h.opcode = FUSE_STATFS;
@@ -456,6 +503,10 @@ static int fuse_statfs(struct dentry *dentry, struct kstatfs *buf)
 
 enum {
 	OPT_FD,
+#ifdef CONFIG_FUSE_BPF
+	OPT_ROOT_DIR,
+	OPT_ROOT_BPF,
+#endif
 	OPT_ROOTMODE,
 	OPT_USER_ID,
 	OPT_GROUP_ID,
@@ -467,6 +518,10 @@ enum {
 };
 
 static const match_table_t tokens = {
+#ifdef CONFIG_FUSE_BPF
+	{OPT_ROOT_DIR,			"root_dir=%u"},
+	{OPT_ROOT_BPF,			"root_bpf=%u"},
+#endif
 	{OPT_FD,			"fd=%u"},
 	{OPT_ROOTMODE,			"rootmode=%o"},
 	{OPT_USER_ID,			"user_id=%u"},
@@ -493,6 +548,10 @@ static int parse_fuse_opt(char *opt, struct fuse_mount_data *d, int is_bdev)
 {
 	char *p;
 	memset(d, 0, sizeof(struct fuse_mount_data));
+#ifdef CONFIG_FUSE_BPF
+	d->root_dir = -1;
+	d->root_bpf = -1;
+#endif
 	d->max_read = ~0;
 	d->blksize = FUSE_DEFAULT_BLKSIZE;
 
@@ -513,6 +572,17 @@ static int parse_fuse_opt(char *opt, struct fuse_mount_data *d, int is_bdev)
 			d->fd_present = 1;
 			break;
 
+#ifdef CONFIG_FUSE_BPF
+		case OPT_ROOT_DIR:
+		case OPT_ROOT_BPF:
+			if (is_bdev || match_int(&args[0], &value) || value < 0)
+				return 0;
+			if (token == OPT_ROOT_DIR)
+				d->root_dir = value;
+			else
+				d->root_bpf = value;
+			break;
+#endif
 		case OPT_ROOTMODE:
 			if (match_octal(&args[0], &value))
 				return 0;
@@ -565,6 +635,10 @@ static int parse_fuse_opt(char *opt, struct fuse_mount_data *d, int is_bdev)
 		}
 	}
 
+#ifdef CONFIG_FUSE_BPF
+	if ((d->root_bpf >= 0 || d->root_dir >= 0) && !S_ISDIR(d->rootmode))
+		return 0;
+#endif
 	if (!d->fd_present || !d->rootmode_present ||
 	    !d->user_id_present || !d->group_id_present)
 		return 0;
@@ -704,7 +778,7 @@ static struct dentry *fuse_get_dentry(struct super_block *sb,
 			goto out_iput;
 	}
 	err = -ESTALE;
-	if (inode->i_generation != handle->generation)
+	if (fuse_backed(inode) || inode->i_generation != handle->generation)
 		goto out_iput;
 
 	entry = d_obtain_alias(inode);
@@ -719,36 +793,83 @@ static struct dentry *fuse_get_dentry(struct super_block *sb,
 	return ERR_PTR(err);
 }
 
+#ifdef CONFIG_FUSE_BPF
+/* Backing handles refer to a live upper alias, never to a lower path. */
+#define FUSE_FH_BACKING 0x83
+#define FUSE_FH_BACKING_PARENT 0x84
+
+static int backing_cookie_eq(struct inode *inode, void *data)
+{
+	return fuse_backed(inode) && get_fuse_inode(inode)->backing_cookie == *(u64 *)data;
+}
+
+static struct dentry *backing_alias(struct super_block *sb, u32 *raw)
+{
+	struct fuse_conn *fc = get_fuse_conn_super(sb);
+	u64 cookie = (u64)raw[0] << 32 | raw[1];
+	struct inode *inode;
+	struct dentry *entry;
+
+	if (!cookie || !fc->export_support || !fc->backing_root ||
+	    !READ_ONCE(fc->connected) || !fuse_allow_current_process(fc))
+		return ERR_PTR(-ESTALE);
+	inode = ilookup5(sb, cookie, backing_cookie_eq, &cookie);
+	if (!inode)
+		return ERR_PTR(-ESTALE);
+	entry = inode->i_generation == raw[2] ? d_find_alias(inode) : NULL;
+	iput(inode);
+	if (!entry)
+		return ERR_PTR(-ESTALE);
+	if (entry != sb->s_root &&
+	    (d_unhashed(entry) || !is_subdir(entry, sb->s_root) ||
+	     fuse_bpf_revalidate(entry, 0) != 1)) {
+		dput(entry);
+		return ERR_PTR(-ESTALE);
+	}
+	return entry;
+}
+#endif
+
+static void fuse_encode_inode(struct inode *inode, u32 *fh)
+{
+	u64 id = get_node_id(inode);
+
+#ifdef CONFIG_FUSE_BPF
+	if (fuse_backed(inode))
+		id = get_fuse_inode(inode)->backing_cookie;
+#endif
+	fh[0] = upper_32_bits(id);
+	fh[1] = lower_32_bits(id);
+	fh[2] = inode->i_generation;
+}
+
 static int fuse_encode_fh(struct inode *inode, u32 *fh, int *max_len,
 			   struct inode *parent)
 {
 	int len = parent ? 6 : 3;
-	u64 nodeid;
-	u32 generation;
+	int type = parent ? 0x82 : 0x81;
+
+#ifdef CONFIG_FUSE_BPF
+	if (fuse_backed(inode) || fuse_backed(parent)) {
+		if (!fuse_backed(inode) || (parent && !fuse_backed(parent)) ||
+		    !get_fuse_conn(inode)->export_support ||
+		    !get_fuse_inode(inode)->backing_cookie ||
+		    (parent && !get_fuse_inode(parent)->backing_cookie))
+			return FILEID_INVALID;
+		type = parent ? FUSE_FH_BACKING_PARENT : FUSE_FH_BACKING;
+	}
+#endif
 
 	if (*max_len < len) {
 		*max_len = len;
 		return  FILEID_INVALID;
 	}
 
-	nodeid = get_fuse_inode(inode)->nodeid;
-	generation = inode->i_generation;
-
-	fh[0] = (u32)(nodeid >> 32);
-	fh[1] = (u32)(nodeid & 0xffffffff);
-	fh[2] = generation;
-
-	if (parent) {
-		nodeid = get_fuse_inode(parent)->nodeid;
-		generation = parent->i_generation;
-
-		fh[3] = (u32)(nodeid >> 32);
-		fh[4] = (u32)(nodeid & 0xffffffff);
-		fh[5] = generation;
-	}
-
+	fuse_encode_inode(inode, fh);
+	if (parent)
+		fuse_encode_inode(parent, fh + 3);
 	*max_len = len;
-	return parent ? 0x82 : 0x81;
+	return type;
 }
 
 static struct dentry *fuse_fh_to_dentry(struct super_block *sb,
@@ -756,6 +877,11 @@ static struct dentry *fuse_fh_to_dentry(struct super_block *sb,
 {
 	struct fuse_inode_handle handle;
 
+#ifdef CONFIG_FUSE_BPF
+	if ((fh_type == FUSE_FH_BACKING && fh_len == 3) ||
+	    (fh_type == FUSE_FH_BACKING_PARENT && fh_len == 6))
+		return backing_alias(sb, fid->raw);
+#endif
 	if ((fh_type != 0x81 && fh_type != 0x82) || fh_len < 3)
 		return NULL;
 
@@ -770,6 +896,10 @@ static struct dentry *fuse_fh_to_parent(struct super_block *sb,
 {
 	struct fuse_inode_handle parent;
 
+#ifdef CONFIG_FUSE_BPF
+	if (fh_type == FUSE_FH_BACKING_PARENT && fh_len == 6)
+		return backing_alias(sb, fid->raw + 3);
+#endif
 	if (fh_type != 0x82 || fh_len < 6)
 		return NULL;
 
@@ -791,6 +921,15 @@ static struct dentry *fuse_get_parent(struct dentry *child)
 
 	if (!fc->export_support)
 		return ERR_PTR(-ESTALE);
+#ifdef CONFIG_FUSE_BPF
+	if (fuse_backed(child_inode)) {
+		if (!get_fuse_inode(child_inode)->backing_cookie ||
+		    !READ_ONCE(fc->connected) || !fuse_allow_current_process(fc) ||
+		    IS_ROOT(child) || fuse_bpf_revalidate(child, 0) != 1)
+			return ERR_PTR(-ESTALE);
+		return dget_parent(child);
+	}
+#endif
 
 	err = fuse_lookup_name(child_inode->i_sb, get_node_id(child_inode),
 			       &name, &outarg, &inode);
@@ -1152,13 +1291,45 @@ static int fuse_fill_super(struct super_block *sb, void *data, int silent)
 	fc->allow_other = d.allow_other;
 	fc->user_id = d.user_id;
 	fc->group_id = d.group_id;
+	if (IS_ENABLED(CONFIG_FUSE_BPF) && fc->allow_other &&
+	    uid_eq(fc->user_id, GLOBAL_ROOT_UID))
+		sb->s_stack_depth = FILESYSTEM_MAX_STACK_DEPTH;
 	fc->max_read = max_t(unsigned, 4096, d.max_read);
 
 	/* Used by get_root_inode() */
 	sb->s_fs_info = fc;
 
 	err = -ENOMEM;
-	root = fuse_get_root_inode(sb, d.rootmode);
+#ifdef CONFIG_FUSE_BPF
+	if (d.root_dir >= 0) {
+		fc->backing_root = 1;
+		root = fuse_bpf_root(fc, d.root_dir, d.root_bpf);
+		if (IS_ERR(root)) {
+			err = PTR_ERR(root);
+			goto err_dev_free;
+		}
+	} else
+#endif
+		root = fuse_get_root_inode(sb, d.rootmode);
+#ifdef CONFIG_FUSE_BPF
+	if (root && d.root_dir < 0 && d.root_bpf >= 0) {
+		struct bpf_prog *prog;
+
+		err = -EPERM;
+		if (!uid_eq(fc->user_id, GLOBAL_ROOT_UID) || !fc->allow_other) {
+			iput(root);
+			goto err_dev_free;
+		}
+		prog = bpf_prog_get_type(d.root_bpf, BPF_PROG_TYPE_FUSE);
+		if (IS_ERR(prog)) {
+			err = PTR_ERR(prog);
+			iput(root);
+			goto err_dev_free;
+		}
+		get_fuse_inode(root)->bpf = prog;
+		err = -ENOMEM;
+	}
+#endif
 	sb->s_d_op = &fuse_root_dentry_operations;
 	root_dentry = d_make_root(root);
 	if (!root_dentry)
@@ -1351,6 +1522,47 @@ static void fuse_fs_cleanup(void)
 
 static struct kobject *fuse_kobj;
 
+#ifdef CONFIG_FUSE_BPF
+static ssize_t bpf_prog_type_fuse_show(struct kobject *kobj,
+				       struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", BPF_PROG_TYPE_FUSE);
+}
+static struct kobj_attribute bpf_prog_type_fuse_attr = __ATTR_RO(bpf_prog_type_fuse);
+
+static ssize_t fuse_bpf_show(struct kobject *kobj, struct kobj_attribute *attr,
+			     char *buf)
+{
+	/* vold omits the Android/data and Android/obb bind mounts when
+	 * this reads "supported". Keep them if the loader failed.
+	 */
+	return sysfs_emit(buf, "%s\n",
+			  bpf_fuse_is_pinned() ? "supported" : "unavailable");
+}
+static struct kobj_attribute fuse_bpf_attr = __ATTR_RO(fuse_bpf);
+
+static struct attribute *fuse_bpf_attrs[] = {
+	&bpf_prog_type_fuse_attr.attr,
+	NULL,
+};
+static const struct attribute_group fuse_bpf_group = {
+	.attrs = fuse_bpf_attrs,
+};
+static struct attribute *fuse_feature_attrs[] = {
+	&fuse_bpf_attr.attr,
+	NULL,
+};
+static const struct attribute_group fuse_feature_group = {
+	.name = "features",
+	.attrs = fuse_feature_attrs,
+};
+static const struct attribute_group *fuse_bpf_groups[] = {
+	&fuse_bpf_group,
+	&fuse_feature_group,
+	NULL,
+};
+#endif
+
 static int fuse_sysfs_init(void)
 {
 	int err;
@@ -1364,6 +1576,13 @@ static int fuse_sysfs_init(void)
 	err = sysfs_create_mount_point(fuse_kobj, "connections");
 	if (err)
 		goto out_fuse_unregister;
+#ifdef CONFIG_FUSE_BPF
+	err = sysfs_create_groups(fuse_kobj, fuse_bpf_groups);
+	if (err) {
+		sysfs_remove_mount_point(fuse_kobj, "connections");
+		goto out_fuse_unregister;
+	}
+#endif
 
 	return 0;
 
@@ -1375,6 +1594,9 @@ static int fuse_sysfs_init(void)
 
 static void fuse_sysfs_cleanup(void)
 {
+#ifdef CONFIG_FUSE_BPF
+	sysfs_remove_groups(fuse_kobj, fuse_bpf_groups);
+#endif
 	sysfs_remove_mount_point(fuse_kobj, "connections");
 	kobject_put(fuse_kobj);
 }

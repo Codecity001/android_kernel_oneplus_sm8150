@@ -58,10 +58,22 @@ struct fuse_forget_link {
 	struct fuse_forget_link *next;
 };
 
+struct fuse_bpf_entry {
+	struct fuse_entry_bpf_out out;
+	struct file *file;
+	struct bpf_prog *prog;
+};
+
 /** FUSE inode */
 struct fuse_inode {
 	/** Inode data */
 	struct inode inode;
+#ifdef CONFIG_FUSE_BPF
+	struct path lower;
+	struct bpf_prog *bpf;
+	unsigned int lower_seq;
+	u64 backing_cookie;
+#endif
 
 	/** Unique ID, which identifies the inode between userspace
 	 * and kernel */
@@ -136,6 +148,9 @@ struct fuse_passthrough {
 
 /** FUSE specific file data */
 struct fuse_file {
+#ifdef CONFIG_FUSE_BPF
+	struct file *backing_file;
+#endif
 	/** Fuse connection for this file */
 	struct fuse_conn *fc;
 
@@ -179,6 +194,14 @@ struct fuse_in_arg {
 	const void *value;
 };
 
+#ifdef CONFIG_FUSE_BPF
+#define FUSE_REQ_IN_ARGS FUSE_MAX_IN_ARGS
+#define FUSE_REQ_OUT_ARGS FUSE_MAX_OUT_ARGS
+#else
+#define FUSE_REQ_IN_ARGS 3
+#define FUSE_REQ_OUT_ARGS 2
+#endif
+
 /** The request input */
 struct fuse_in {
 	/** The request header */
@@ -191,7 +214,7 @@ struct fuse_in {
 	unsigned numargs;
 
 	/** Array of arguments */
-	struct fuse_in_arg args[3];
+	struct fuse_in_arg args[FUSE_REQ_IN_ARGS];
 };
 
 /** One output argument of a request */
@@ -227,7 +250,7 @@ struct fuse_out {
 	unsigned numargs;
 
 	/** Array of arguments */
-	struct fuse_arg args[2];
+	struct fuse_arg args[FUSE_REQ_OUT_ARGS];
 };
 
 /** FUSE page descriptor */
@@ -237,19 +260,25 @@ struct fuse_page_desc {
 };
 
 struct fuse_args {
+#ifdef CONFIG_FUSE_BPF
+	struct fuse_bpf_entry *bpf_entry;
+#endif
 	struct {
 		struct {
 			uint32_t opcode;
+#ifdef CONFIG_FUSE_BPF
+			uint32_t error_in;
+#endif
 			uint64_t nodeid;
 		} h;
 		unsigned numargs;
-		struct fuse_in_arg args[3];
+		struct fuse_in_arg args[FUSE_REQ_IN_ARGS];
 
 	} in;
 	struct {
 		unsigned argvar:1;
 		unsigned numargs;
-		struct fuse_arg args[2];
+		struct fuse_arg args[FUSE_REQ_OUT_ARGS];
 	} out;
 };
 
@@ -336,6 +365,9 @@ struct fuse_req {
 
 	/** The request input */
 	struct fuse_in in;
+#ifdef CONFIG_FUSE_BPF
+	struct fuse_bpf_entry *bpf_entry;
+#endif
 
 	/** The request output */
 	struct fuse_out out;
@@ -653,6 +685,11 @@ struct fuse_conn {
 
 	/** Allow other than the mounter user to access the filesystem ? */
 	unsigned allow_other:1;
+
+#ifdef CONFIG_FUSE_BPF
+	/* Only explicit root_dir mounts opt in to links and user xattrs. */
+	unsigned backing_root:1;
+#endif
 
 	/** Passthrough mode for read/write IO */
 	unsigned int passthrough:1;
@@ -1008,6 +1045,8 @@ bool fuse_write_update_size(struct inode *inode, loff_t pos);
 int fuse_flush_times(struct inode *inode, struct fuse_file *ff);
 int fuse_write_inode(struct inode *inode, struct writeback_control *wbc);
 
+void fuse_iattr_to_fattr(struct iattr *iattr, struct fuse_setattr_in *arg,
+			 bool trust_local_cmtime);
 int fuse_do_setattr(struct dentry *dentry, struct iattr *attr,
 		    struct file *file);
 
@@ -1036,6 +1075,78 @@ int fuse_passthrough_setup(struct fuse_conn *fc, struct fuse_file *ff,
 void fuse_passthrough_release(struct fuse_passthrough *passthrough);
 ssize_t fuse_passthrough_read_iter(struct kiocb *iocb, struct iov_iter *to);
 ssize_t fuse_passthrough_write_iter(struct kiocb *iocb, struct iov_iter *from);
+extern const struct file_operations fuse_direct_io_file_operations;
+ssize_t fuse_lower_aio(struct kiocb *iocb, struct file *lower,
+		       struct iov_iter *iter, bool write);
 ssize_t fuse_passthrough_mmap(struct file *file, struct vm_area_struct *vma);
+
+int fuse_access(struct inode *inode, int mask);
+void fuse_fillattr(struct inode *inode, struct fuse_attr *attr, struct kstat *stat);
+int fuse_atomic_open(struct inode *dir, struct dentry *entry, struct file *file,
+		     unsigned int flags, umode_t mode, int *opened);
+
+#ifdef CONFIG_FUSE_BPF
+/* Internal dispatch result, distinct from zero and FUSE_BPF_POST_FILTER. */
+#define FUSE_BPF_DAEMON 1
+
+extern const struct inode_operations fuse_dir_inode_operations;
+extern const struct inode_operations fuse_symlink_inode_operations;
+extern const struct file_operations fuse_dir_operations;
+int fuse_bpf_capture(struct fuse_conn *fc, struct fuse_bpf_entry *entry, bool post);
+struct inode *fuse_bpf_root(struct fuse_conn *fc, int dirfd, int progfd);
+void fuse_bpf_entry_put(struct fuse_bpf_entry *entry);
+struct inode *fuse_bpf_inode(struct super_block *sb, struct path *path,
+			     struct bpf_prog *prog, u64 nodeid);
+void fuse_bpf_evict(struct fuse_inode *fi);
+int fuse_bpf_revalidate(struct dentry *entry, unsigned int flags);
+int fuse_bpf_before(struct inode *inode, struct fuse_args *args);
+int fuse_bpf_after(struct inode *inode, struct fuse_args *args, int error);
+static inline int fuse_bpf_begin(struct inode *inode, struct fuse_args *args,
+				 unsigned int op, const void *input, size_t size)
+{
+	args->in.h.opcode = op;
+	if (input) {
+		args->in.numargs = 1;
+		args->in.args[0] = (struct fuse_in_arg) { size, input };
+	}
+	return fuse_bpf_before(inode, args);
+}
+
+static inline int fuse_bpf_finish(struct inode *inode, struct fuse_args *args,
+				  int post, int error, void *output, size_t size)
+{
+	if (!post)
+		return error;
+	if (output) {
+		args->out.numargs = 1;
+		args->out.args[0] = (struct fuse_arg) { size, output };
+	}
+	return fuse_bpf_after(inode, args, error);
+}
+
+static inline struct fuse_file *fuse_file_data(struct file *file)
+{
+	return file->private_data;
+}
+
+int fuse_bpf_create_open(struct inode *dir, struct dentry *entry, struct file *file,
+			 unsigned int flags, umode_t mode, int *opened);
+int fuse_bpf_open_created(struct inode *inode, struct file *file);
+int fuse_bpf_readdir(struct file *file, struct dir_context *ctx);
+extern const struct inode_operations fuse_backing_dir_iops;
+extern const struct inode_operations fuse_backing_file_iops;
+extern const struct file_operations fuse_backing_file_fops;
+extern const struct file_operations fuse_backing_dir_fops;
+
+static inline bool fuse_backed(struct inode *inode)
+{
+	return inode && get_fuse_inode(inode)->lower.dentry;
+}
+#else
+static inline bool fuse_backed(struct inode *inode)
+{
+	return false;
+}
+#endif
 
 #endif /* _FS_FUSE_I_H */
