@@ -354,6 +354,46 @@ static void build_epilogue(struct jit_ctx *ctx, bool was_classic)
 	emit(A64_RET(A64_LR), ctx);
 }
 
+/* Keep the inputs intact across exclusive-store retries, including when
+ * CMPXCHG uses R0 as both the expected and the replacement value.
+ */
+static int emit_atomic_fetch(const struct bpf_insn *insn, u8 addr,
+			     struct jit_ctx *ctx)
+{
+	const u8 old = bpf2a64[TMP_REG_2];
+	const u8 status = bpf2a64[TMP_REG_3];
+	const u8 src = bpf2a64[insn->src_reg];
+	const u8 r0 = bpf2a64[BPF_REG_0];
+	u8 result = src, value = src;
+	int loop = ctx->idx;
+
+	if (BPF_SIZE(insn->code) != BPF_DW)
+		return -EINVAL;
+
+	emit(A64_LDXR(1, old, addr), ctx);
+	switch (insn->imm) {
+	case BPF_ADD | BPF_FETCH:
+		value = bpf2a64[BPF_REG_AX];
+		emit(A64_ADD(1, value, old, src), ctx);
+		break;
+	case BPF_XCHG:
+		break;
+	case BPF_CMPXCHG:
+		result = r0;
+		emit(A64_EOR(1, status, old, r0), ctx);
+		/* A mismatch skips the store and its retry branch. */
+		emit(A64_CBNZ(1, status, 3), ctx);
+		break;
+	default:
+		return -EINVAL;
+	}
+	emit(A64_STLXR(1, value, addr, status), ctx);
+	emit(A64_COMP_BRANCH(0, status, (loop - ctx->idx) * 4, NONZERO), ctx);
+	emit(A64_DMB_ISH, ctx);
+	emit(A64_MOV(1, result, old), ctx);
+	return 0;
+}
+
 /* JITs an eBPF instruction.
  * Returns:
  * 0  - successfully JITed an 8-byte eBPF instruction.
@@ -766,10 +806,8 @@ emit_cond_jmp:
 		}
 		break;
 
-	/* STX XADD: lock *(u32 *)(dst + off) += src */
-	case BPF_STX | BPF_XADD | BPF_W:
-	/* STX XADD: lock *(u64 *)(dst + off) += src */
-	case BPF_STX | BPF_XADD | BPF_DW:
+	case BPF_STX | BPF_ATOMIC | BPF_W:
+	case BPF_STX | BPF_ATOMIC | BPF_DW:
 		if (!off) {
 			reg = dst;
 		} else {
@@ -777,6 +815,8 @@ emit_cond_jmp:
 			emit(A64_ADD(1, tmp, tmp, dst), ctx);
 			reg = tmp;
 		}
+		if (imm != BPF_ADD)
+			return emit_atomic_fetch(insn, reg, ctx);
 		if (cpus_have_cap(ARM64_HAS_LSE_ATOMICS)) {
 			emit(A64_STADD(isdw, reg, src), ctx);
 		} else {

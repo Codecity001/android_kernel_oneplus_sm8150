@@ -770,6 +770,9 @@ u32 aarch64_insn_gen_load_store_ex(enum aarch64_insn_register reg,
 	case AARCH64_INSN_LDST_LOAD_EX:
 		insn = aarch64_insn_get_load_ex_value();
 		break;
+	case AARCH64_INSN_LDST_STORE_REL_EX:
+		insn = aarch64_insn_get_store_rel_ex_value();
+		break;
 	case AARCH64_INSN_LDST_STORE_EX:
 		insn = aarch64_insn_get_store_ex_value();
 		break;
@@ -930,19 +933,28 @@ static u32 __get_barrier_crm_val(enum aarch64_insn_mb_type type)
 	}
 }
 
-u32 aarch64_insn_gen_dsb(enum aarch64_insn_mb_type type)
+static u32 gen_barrier(u32 insn, enum aarch64_insn_mb_type type)
 {
-	u32 opt, insn;
+	u32 opt;
 
 	opt = __get_barrier_crm_val(type);
 	if (opt == AARCH64_BREAK_FAULT)
 		return AARCH64_BREAK_FAULT;
 
-	insn = aarch64_insn_get_dsb_base_value();
 	insn &= ~GENMASK(11, 8);
 	insn |= (opt << 8);
 
 	return insn;
+}
+
+u32 aarch64_insn_gen_dsb(enum aarch64_insn_mb_type type)
+{
+	return gen_barrier(aarch64_insn_get_dsb_base_value(), type);
+}
+
+u32 aarch64_insn_gen_dmb(enum aarch64_insn_mb_type type)
+{
+	return gen_barrier(aarch64_insn_get_dmb_base_value(), type);
 }
 
 u32 aarch64_insn_gen_add_sub_imm(enum aarch64_insn_register dst,

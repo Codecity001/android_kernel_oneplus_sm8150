@@ -100,6 +100,10 @@
 #define A64_STXR(sf, Rt, Rn, Rs) \
 	A64_LSX(sf, Rt, Rn, Rs, STORE_EX)
 
+#define A64_STLXR(sf, Rt, Rn, Rs) \
+	A64_LSX(sf, Rt, Rn, Rs, STORE_REL_EX)
+#define A64_DMB_ISH aarch64_insn_gen_dmb(AARCH64_INSN_MB_ISH)
+
 /* LSE atomics */
 #define A64_STADD(sf, Rn, Rs) \
 	aarch64_insn_gen_stadd(Rn, Rs, A64_SIZE(sf))
