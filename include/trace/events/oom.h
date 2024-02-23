@@ -72,19 +72,41 @@ TRACE_EVENT(reclaim_retry_zone,
 );
 
 TRACE_EVENT(mark_victim,
-	TP_PROTO(int pid),
+	TP_PROTO(struct task_struct *task, uid_t uid),
 
-	TP_ARGS(pid),
+	TP_ARGS(task, uid),
 
 	TP_STRUCT__entry(
 		__field(int, pid)
+		__dynamic_array(char, comm, TASK_COMM_LEN)
+		__field(unsigned long, total_vm)
+		__field(unsigned long, anon_rss)
+		__field(unsigned long, file_rss)
+		__field(unsigned long, shmem_rss)
+		__field(uid_t, uid)
+		__field(unsigned long, pgtables)
+		__field(short, oom_score_adj)
 	),
 
 	TP_fast_assign(
-		__entry->pid = pid;
+		struct mm_struct *mm = task->mm;
+		const int shift = PAGE_SHIFT - 10;
+
+		__entry->pid = task->pid;
+		strscpy_pad(__get_str(comm), task->comm, TASK_COMM_LEN);
+		__entry->total_vm = mm->total_vm << shift;
+		__entry->anon_rss = get_mm_counter(mm, MM_ANONPAGES) << shift;
+		__entry->file_rss = get_mm_counter(mm, MM_FILEPAGES) << shift;
+		__entry->shmem_rss = get_mm_counter(mm, MM_SHMEMPAGES) << shift;
+		__entry->uid = uid;
+		__entry->pgtables = mm_pgtables_bytes(mm) >> 10;
+		__entry->oom_score_adj = READ_ONCE(task->signal->oom_score_adj);
 	),
 
-	TP_printk("pid=%d", __entry->pid)
+	TP_printk("pid=%d comm=%s total-vm=%lukB anon-rss=%lukB file-rss=%lukB shmem-rss=%lukB uid=%u pgtables=%lukB oom_score_adj=%hd",
+		  __entry->pid, __get_str(comm), __entry->total_vm,
+		  __entry->anon_rss, __entry->file_rss, __entry->shmem_rss,
+		  __entry->uid, __entry->pgtables, __entry->oom_score_adj)
 );
 
 TRACE_EVENT(wake_reaper,
