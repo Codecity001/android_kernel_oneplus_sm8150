@@ -13,6 +13,9 @@ obj-${CONFIG_BPF_LSM}	  += bpf_inode_storage.o
 obj-$(CONFIG_BPF_SYSCALL) += disasm.o
 obj-$(CONFIG_BPF_JIT) += trampoline.o
 obj-$(CONFIG_BPF_SYSCALL) += btf.o
+ifeq ($(CONFIG_DMA_SHARED_BUFFER)$(CONFIG_DEBUG_INFO_BTF),yy)
+obj-$(CONFIG_BPF_SYSCALL) += dmabuf_iter.o
+endif
 obj-$(CONFIG_BPF_JIT) += dispatcher.o
 ifeq ($(CONFIG_NET),y)
 obj-$(CONFIG_BPF_SYSCALL) += devmap.o

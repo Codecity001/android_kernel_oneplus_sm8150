@@ -66,7 +66,39 @@ struct dma_proc {
 	struct list_head head;
 };
 
-static struct dma_buf_list db_list;
+static struct dma_buf_list db_list = {
+	.head = LIST_HEAD_INIT(db_list.head),
+	.lock = __MUTEX_INITIALIZER(db_list.lock),
+};
+
+#if defined(CONFIG_BPF_SYSCALL) && defined(CONFIG_DEBUG_INFO_BTF)
+/* The list lock stabilizes the file pointer, but its count may be zero.
+ * Take the next reference before dropping the previous one outside the lock.
+ */
+struct dma_buf *dma_buf_iter_next(struct dma_buf *prev)
+{
+	struct list_head *node;
+	struct dma_buf *next = NULL;
+
+	mutex_lock(&db_list.lock);
+	node = prev ? prev->list_node.next : db_list.head.next;
+	for (; node != &db_list.head; node = node->next) {
+		struct dma_buf *buf = list_entry(node, struct dma_buf, list_node);
+
+		if (get_file_rcu(buf->file)) {
+			next = buf;
+			break;
+		}
+	}
+	mutex_unlock(&db_list.lock);
+
+	if (next)
+		dma_buf_ref_mod(next, 1);
+	if (prev)
+		dma_buf_put(prev);
+	return next;
+}
+#endif
 
 static void dmabuf_dent_put(struct dma_buf *dmabuf)
 {
@@ -143,6 +175,8 @@ static int dma_buf_file_release(struct inode *inode, struct file *file)
 		return -EINVAL;
 
 	dmabuf = file->private_data;
+	if (!dmabuf)
+		return 0;
 
 	mutex_lock(&db_list.lock);
 	list_del(&dmabuf->list_node);
@@ -675,13 +709,13 @@ struct dma_buf *dma_buf_export(const struct dma_buf_export_info *exp_info)
 	dma_buf_ref_init(dmabuf);
 	dma_buf_ref_mod(dmabuf, 1);
 
-	mutex_lock(&db_list.lock);
-	list_add(&dmabuf->list_node, &db_list.head);
-	mutex_unlock(&db_list.lock);
-
 	ret = dma_buf_stats_setup(dmabuf);
 	if (ret)
 		goto err_sysfs;
+
+	mutex_lock(&db_list.lock);
+	list_add(&dmabuf->list_node, &db_list.head);
+	mutex_unlock(&db_list.lock);
 
 	return dmabuf;
 
@@ -692,8 +726,13 @@ err_sysfs:
 	 * early before calling the release() dma_buf op.
 	 */
 	file->f_path.dentry->d_fsdata = NULL;
+	/* A deferred file release must not unlink an unpublished buffer. */
+	file->private_data = NULL;
 	fput(file);
+	dma_buf_ref_destroy(dmabuf);
 err_dmabuf:
+	if (!exp_info->resv)
+		reservation_object_fini(resv);
 	kfree(dmabuf);
 err_module:
 	module_put(exp_info->owner);
@@ -1686,8 +1725,6 @@ static int __init dma_buf_init(void)
 	if (IS_ERR(dma_buf_mnt))
 		return PTR_ERR(dma_buf_mnt);
 
-	mutex_init(&db_list.lock);
-	INIT_LIST_HEAD(&db_list.head);
 	dma_buf_init_debugfs();
 	return 0;
 }
