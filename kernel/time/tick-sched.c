@@ -1227,6 +1227,7 @@ static void tick_nohz_handler(struct clock_event_device *dev)
 		ts->inidle = 2;
 
 	dev->next_event = KTIME_MAX;
+	dev->next_event_forced = 0;
 
 	tick_sched_do_timer(now);
 	tick_sched_handle(ts, regs);
