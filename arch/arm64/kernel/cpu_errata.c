@@ -733,6 +733,18 @@ const struct arm64_cpu_capabilities arm64_errata[] = {
 				  13, 14),
 	},
 #endif
+#ifdef CONFIG_ARM64_ERRATUM_4118414
+	{
+		.desc = "ARM erratum 4118414",
+		.capability = ARM64_WORKAROUND_REPEAT_TLBI,
+		ERRATA_MIDR_RANGE_LIST(((const struct midr_range[]) {
+			MIDR_ALL_VERSIONS(MIDR_CORTEX_A76),
+			/* Kryo 4xx Gold is a Cortex-A76 derivative */
+			MIDR_ALL_VERSIONS(MIDR_KRYO4G),
+			{}
+		})),
+	},
+#endif
 #ifdef CONFIG_ARM64_ERRATUM_858921
 	{
 	/* Cortex-A73 all versions */
