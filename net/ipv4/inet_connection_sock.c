@@ -765,6 +765,7 @@ static void reqsk_timer_handler(unsigned long data)
 		goto drop;
 
 	max_retries = icsk->icsk_syn_retries ? : net->ipv4.sysctl_tcp_synack_retries;
+	max_retries = min(max_retries, MAX_TCP_SYNCNT);
 	thresh = max_retries;
 	/* Normally all the openreqs are young and become mature
 	 * (i.e. converted to established socket) for first timeout.
@@ -808,7 +809,7 @@ static void reqsk_timer_handler(unsigned long data)
 
 		if (req->num_timeout++ == 0)
 			atomic_dec(&queue->young);
-		timeo = min(TCP_TIMEOUT_INIT << req->num_timeout, TCP_RTO_MAX);
+		timeo = tcp_reqsk_timeout(req);
 		mod_timer(&req->rsk_timer, jiffies + timeo);
 		return;
 	}
