@@ -337,6 +337,9 @@ int reuseport_detach_prog(struct sock *sk)
 	struct sock_reuseport *reuse;
 	struct bpf_prog *old_prog;
 
+	if (sock_flag(sk, SOCK_FILTER_LOCKED))
+		return -EPERM;
+
 	if (!rcu_access_pointer(sk->sk_reuseport_cb))
 		return sk->sk_reuseport ? -ENOENT : -EINVAL;
 
