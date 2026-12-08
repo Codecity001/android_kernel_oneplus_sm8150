@@ -965,8 +965,8 @@ int inet_csk_listen_start(struct sock *sk, int backlog)
 
 	/* There is race window here: we announce ourselves listening,
 	 * but this transition is still not validated by get_port().
-	 * It is OK, because this socket enters to hash table only
-	 * after validation is complete.
+	 * Requests from a previous listen can queue children before
+	 * validation completes.
 	 */
 	err = -EADDRINUSE;
 	sk_state_store(sk, TCP_LISTEN);
@@ -980,7 +980,8 @@ int inet_csk_listen_start(struct sock *sk, int backlog)
 			return 0;
 	}
 
-	sk->sk_state = TCP_CLOSE;
+	sk_state_store(sk, TCP_CLOSE);
+	inet_csk_listen_stop(sk);
 	return err;
 }
 EXPORT_SYMBOL_GPL(inet_csk_listen_start);
