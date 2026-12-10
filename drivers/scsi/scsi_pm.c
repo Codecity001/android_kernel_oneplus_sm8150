@@ -95,6 +95,9 @@ static int scsi_dev_type_resume(struct device *dev,
 			 */
 			if (sdev->request_queue->dev)
 				blk_post_runtime_resume(sdev->request_queue, 0);
+		} else if (err) {
+			blk_pm_request_resume_pending(
+				to_scsi_device(dev)->request_queue);
 		}
 	}
 
