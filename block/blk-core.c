@@ -3773,6 +3773,28 @@ void blk_set_runtime_active(struct request_queue *q)
 	spin_unlock_irq(q->queue_lock);
 }
 EXPORT_SYMBOL(blk_set_runtime_active);
+
+/**
+ * blk_pm_request_resume_pending - Ask again for a resume of a held queue
+ * @q: the queue of the device
+ *
+ * The PM core drops a resume request asked for while runtime PM of the
+ * device is disabled, and blk_pm_add_request() only asks when a request
+ * is inserted. A system resume hook that leaves the device runtime
+ * suspended can call this so that requests held by blk_pm_peek_request()
+ * in the meantime do not wait for the next insert.
+ */
+void blk_pm_request_resume_pending(struct request_queue *q)
+{
+	if (!q->dev)
+		return;
+
+	spin_lock_irq(q->queue_lock);
+	if (q->nr_pending && q->rpm_status == RPM_SUSPENDED)
+		pm_request_resume(q->dev);
+	spin_unlock_irq(q->queue_lock);
+}
+EXPORT_SYMBOL(blk_pm_request_resume_pending);
 #endif
 
 int __init blk_dev_init(void)
