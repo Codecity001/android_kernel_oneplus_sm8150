@@ -517,6 +517,11 @@ static int prepare_qmi_response(struct snd_usb_substream *subs,
 			ret = -ENODEV;
 			goto err;
 		}
+		if (!snd_usb_validate_audio_desc(hdr_ptr, protocol)) {
+			uaudio_err("invalid UAC_HEADER desc\n");
+			ret = -EINVAL;
+			goto err;
+		}
 	}
 
 	if (protocol == UAC_VERSION_1) {
