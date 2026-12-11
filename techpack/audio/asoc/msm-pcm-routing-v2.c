@@ -24909,7 +24909,7 @@ static int msm_routing_stereo_channel_reverse_control_put(
 			struct snd_kcontrol *kcontrol,
 			struct snd_ctl_elem_value *ucontrol)
 {
-	int i, idx, be_index, port_id;
+	int i, idx, be_index, port_id, rc;
 	int ret = 0;
 	unsigned long copp;
 
@@ -24933,19 +24933,18 @@ static int msm_routing_stereo_channel_reverse_control_put(
 
 				pr_debug("%s: swap channel control of portid:%d, coppid:%d\n",
 					 __func__, port_id, idx);
-				ret = adm_swap_speaker_channels(
+				rc = adm_swap_speaker_channels(
 					port_id, idx,
 					msm_bedais[be_index].sample_rate,
 					swap_ch);
-				if (ret) {
+				if (rc) {
 					pr_err("%s:Swap_channel failed, err=%d\n",
-						 __func__, ret);
-					goto done;
+						 __func__, rc);
+					ret = rc;
 				}
 			}
 		}
 	}
-done:
 	mutex_unlock(&routing_lock);
 	return ret;
 }
