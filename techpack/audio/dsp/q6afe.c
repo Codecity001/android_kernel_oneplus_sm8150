@@ -8802,23 +8802,21 @@ EXPORT_SYMBOL(send_tfa_cal_unmap_memory);
 
 int send_tfa_cal_in_band(void *buf, int cmd_size)
 {
-	union afe_spkr_prot_config afe_spk_config;
-	int32_t port_id = AFE_PORT_ID_TFADSP_RX;
+	struct param_hdr_v3 param_hdr = {0};
+	int port_id = AFE_PORT_ID_TFADSP_RX;
 
-	if (cmd_size > sizeof(afe_spk_config))
+	if (!buf || cmd_size <= 0 || cmd_size > sizeof(union afe_spkr_prot_config))
 		return -EINVAL;
 
-	memcpy(&afe_spk_config, buf, cmd_size);
+	param_hdr.module_id = AFE_MODULE_ID_TFADSP_RX;
+	param_hdr.instance_id = INSTANCE_ID_0;
+	param_hdr.param_id = AFE_PARAM_ID_TFADSP_RX_CFG;
+	param_hdr.param_size = cmd_size;
 
-	if (afe_spk_prot_prepare(port_id, 0,
-			AFE_PARAM_ID_TFADSP_RX_CFG,
-			&afe_spk_config)) {
-			pr_err("%s: AFE_PARAM_ID_TFADSP_RX_CFG failed\n",
-				   __func__);
-	}
-
-	return 0;
+	return q6afe_pack_and_set_param_in_band(port_id,
+			q6audio_get_port_index(port_id), param_hdr, buf);
 }
+
 EXPORT_SYMBOL(send_tfa_cal_in_band);
 
 int send_tfa_cal_set_bypass(void *buf, int cmd_size)
