@@ -1842,6 +1842,7 @@ fail_idx:
 #ifdef OPLUS_FEATURE_MM_ULTRASOUND
 afe_ultrasound_state_t elus_afe = {
 	.ptr_apr= &this_afe.apr,
+	.ptr_lock = &this_afe.afe_apr_lock,
 	.ptr_status= &this_afe.status,
 	.ptr_state= &this_afe.state,
 	.ptr_wait= this_afe.wait,

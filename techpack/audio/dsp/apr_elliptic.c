@@ -56,6 +56,7 @@ static int afe_set_parameter(int port,
 	u8 *packed_param_data = NULL;
 	int packed_data_size = sizeof(union param_hdrs) + length;
 	int ret = 0;
+	void *packet;
 
 	pr_debug("[ELUS]: inside %s\n", __func__);
 
@@ -108,8 +109,7 @@ static int afe_set_parameter(int port,
 		memcpy(&set_param_v3->param_data, packed_param_data,
 			       packed_data_size);
 
-		atomic_set(elus_afe.ptr_state, 1);
-		ret = apr_send_pkt(*elus_afe.ptr_apr, (uint32_t *) set_param_v3);
+		packet = set_param_v3;
 	} else {
 		set_param_v2_size += packed_data_size;
 		set_param_v2 = kzalloc(set_param_v2_size, GFP_KERNEL);
@@ -132,13 +132,18 @@ static int afe_set_parameter(int port,
 		memcpy(&set_param_v2->param_data, packed_param_data,
 			       packed_data_size);
 
-		atomic_set(elus_afe.ptr_state, 1);
-		ret = apr_send_pkt(*elus_afe.ptr_apr, (uint32_t *) set_param_v2);
+		packet = set_param_v2;
 	}
-	if (ret < 0) {
+	mutex_lock(elus_afe.ptr_lock);
+	atomic_set(elus_afe.ptr_state, 1);
+	atomic_set(elus_afe.ptr_status, 0);
+	ret = apr_send_pkt(*elus_afe.ptr_apr, packet);
+	if (ret <= 0) {
+		if (!ret)
+			ret = -EINVAL;
 		pr_err("%s: Setting param for port %d param[0x%x]failed\n",
 			   __func__, port, param_id);
-		goto fail_cmd;
+		goto unlock;
 	}
 	ret = wait_event_timeout(elus_afe.ptr_wait[index],
 		(atomic_read(elus_afe.ptr_state) == 0),
@@ -146,14 +151,16 @@ static int afe_set_parameter(int port,
 	if (!ret) {
 		pr_err("%s: wait_event timeout\n", __func__);
 		ret = -EINVAL;
-		goto fail_cmd;
+		goto unlock;
 	}
 	if (atomic_read(elus_afe.ptr_status) != 0) {
 		pr_err("%s: set param cmd failed\n", __func__);
 		ret = -EINVAL;
-		goto fail_cmd;
+		goto unlock;
 	}
 	ret = 0;
+unlock:
+	mutex_unlock(elus_afe.ptr_lock);
 fail_cmd:
 	pr_debug("%s param_id %x status %d\n", __func__, param_id, ret);
 	kfree(set_param_v2);

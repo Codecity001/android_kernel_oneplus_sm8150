@@ -1,6 +1,7 @@
 #pragma once
 
 #include <linux/types.h>
+#include <linux/mutex.h>
 #include <dsp/apr_audio-v2.h>
 #include <elliptic/elliptic_data_io.h>
 #include <linux/delay.h>
@@ -36,6 +37,7 @@ typedef struct afe_ultrasound_state {
 	atomic_t *ptr_state;
 	wait_queue_head_t *ptr_wait;
 	int timeout_ms;
+	struct mutex *ptr_lock;
 } afe_ultrasound_state_t;
 
 extern afe_ultrasound_state_t elus_afe;
