@@ -146,6 +146,20 @@ static int scsi_bus_resume_common(struct device *dev,
 {
 	async_func_t fn;
 
+	/*
+	 * System suspend skipped a runtime-suspended device. If its parent
+	 * also stayed asleep, let runtime PM resume the hierarchy on demand.
+	 * A request queued while runtime PM was disabled still needs a kick.
+	 */
+	if (cb == do_scsi_resume && pm_runtime_suspended(dev) &&
+	    dev->parent && pm_runtime_suspended(dev->parent) &&
+	    !dev->parent->power.ignore_children) {
+		if (scsi_is_sdev_device(dev))
+			blk_pm_request_resume_pending(
+				to_scsi_device(dev)->request_queue);
+		return 0;
+	}
+
 	if (!scsi_is_sdev_device(dev))
 		fn = NULL;
 	else if (cb == do_scsi_resume)
