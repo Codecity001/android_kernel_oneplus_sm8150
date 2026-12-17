@@ -11598,12 +11598,12 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 					      BATT_PROFILE_VOTER);
 		break;
 #ifdef OPLUS_FEATURE_CHG_BASIC
-#ifndef CONFIG_OPLUS_SHORT_C_BATT_CHECK
-#ifndef CONFIG_OPLUS_SHORT_USERSPACE
 	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
+#if defined(CONFIG_OPLUS_SHORT_C_BATT_CHECK) || defined(CONFIG_OPLUS_SHORT_USERSPACE)
+		return -ENODATA;
+#else
 		rc = smblib_get_prop_batt_iterm(chg, val);
 		break;
-#endif
 #endif
 #endif
 #ifndef OPLUS_FEATURE_CHG_BASIC
