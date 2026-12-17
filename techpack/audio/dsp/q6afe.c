@@ -42,6 +42,8 @@
 #ifdef CONFIG_SND_SOC_SM8150
 #define AFE_PORT_ID_TFADSP_RX    (AFE_PORT_ID_QUATERNARY_MI2S_RX)
 #define AFE_PORT_ID_TFADSP_TX    (AFE_PORT_ID_QUATERNARY_MI2S_TX)
+#define ACDB_ID_ULTRASOUND_RX	7
+#define AFE_TOPOLOGY_ULTRASOUND_RX	0x112FC
 #else
 #define AFE_PORT_ID_TFADSP_RX    (AFE_PORT_ID_TERTIARY_MI2S_RX)
 #define AFE_PORT_ID_TFADSP_TX    (AFE_PORT_ID_TERTIARY_MI2S_TX)
@@ -184,6 +186,7 @@ struct afe_ctl {
 #ifdef OPLUS_FEATURE_TFA98XX_VI_FEEDBACK
 	struct rtac_cal_block_data tfa_cal;
 	atomic_t tfa_state;
+	bool tfa_rx_ultrasound;
 #endif /* OPLUS_FEATURE_TFA98XX_VI_FEEDBACK */
 };
 
@@ -191,6 +194,14 @@ static atomic_t afe_ports_mad_type[SLIMBUS_PORT_LAST - SLIMBUS_0_RX];
 static unsigned long afe_configured_cmd;
 
 static struct afe_ctl this_afe;
+
+static void afe_clear_tfa_route(u16 port_id)
+{
+#ifdef OPLUS_FEATURE_TFA98XX_VI_FEEDBACK
+	if (port_id == AFE_PORT_ID_TFADSP_RX)
+		WRITE_ONCE(this_afe.tfa_rx_ultrasound, false);
+#endif
+}
 
 #define TIMEOUT_MS 1000
 #define Q6AFE_MAX_VOLUME 0x3FFF
@@ -570,6 +581,9 @@ static int32_t afe_callback(struct apr_client_data *data, void *priv)
 		return -EINVAL;
 	}
 	if (data->opcode == RESET_EVENTS) {
+#ifdef OPLUS_FEATURE_TFA98XX_VI_FEEDBACK
+		afe_clear_tfa_route(AFE_PORT_ID_TFADSP_RX);
+#endif
 		pr_debug("%s: reset event = %d %d apr[%pK]\n",
 			__func__,
 			data->reset_event, data->reset_proc, this_afe.apr);
@@ -2148,8 +2162,8 @@ err_exit:
  * Hence it cannot be reused or resent unless the flag
  * is reset.
  */
-static int afe_get_cal_topology_id(u16 port_id, u32 *topology_id,
-				   int cal_type_index)
+static int afe_get_cal_topology(u16 port_id, struct audio_cal_info_afe_top *cal,
+				int cal_type_index)
 {
 	int ret = 0;
 
@@ -2161,12 +2175,6 @@ static int afe_get_cal_topology_id(u16 port_id, u32 *topology_id,
 			cal_type_index);
 		return -EINVAL;
 	}
-	if (topology_id == NULL) {
-		pr_err("%s: topology_id is NULL\n", __func__);
-		return -EINVAL;
-	}
-	*topology_id = 0;
-
 	mutex_lock(&this_afe.cal_data[cal_type_index]->lock);
 	cal_block = afe_find_cal_topo_id_by_port(
 		this_afe.cal_data[cal_type_index], port_id);
@@ -2185,7 +2193,7 @@ static int afe_get_cal_topology_id(u16 port_id, u32 *topology_id,
 		ret = -EINVAL;
 		goto unlock;
 	}
-	*topology_id = (u32)afe_top_info->topology;
+	*cal = *afe_top_info;
 	cal_utils_mark_cal_used(cal_block);
 
 	pr_debug("%s: port_id = %u acdb_id = %d topology_id = %u ret=%d\n",
@@ -2200,7 +2208,7 @@ static int afe_send_port_topology_id(u16 port_id)
 {
 	struct afe_param_id_set_topology_cfg topology;
 	struct param_hdr_v3 param_info;
-	u32 topology_id = 0;
+	struct audio_cal_info_afe_top cal = {0};
 	int index = 0;
 	int ret = 0;
 
@@ -2213,15 +2221,16 @@ static int afe_send_port_topology_id(u16 port_id)
 		return -EINVAL;
 	}
 
-	ret = afe_get_cal_topology_id(port_id, &topology_id, AFE_TOPOLOGY_CAL);
+	afe_clear_tfa_route(port_id);
+	ret = afe_get_cal_topology(port_id, &cal, AFE_TOPOLOGY_CAL);
 	if (ret < 0) {
 		pr_debug("%s: Check for LSM topology\n", __func__);
-		ret = afe_get_cal_topology_id(port_id, &topology_id,
-					      AFE_LSM_TOPOLOGY_CAL);
+		ret = afe_get_cal_topology(port_id, &cal, AFE_LSM_TOPOLOGY_CAL);
+		cal.acdb_id = 0;
 	}
-	if (ret || !topology_id) {
+	if (ret) {
 		pr_debug("%s: AFE port[%d] get_cal_topology[%d] invalid!\n",
-				__func__, port_id, topology_id);
+				__func__, port_id, cal.topology);
 		goto done;
 	}
 
@@ -2231,7 +2240,7 @@ static int afe_send_port_topology_id(u16 port_id)
 	param_info.param_size = sizeof(topology);
 
 	topology.minor_version = AFE_API_VERSION_TOPOLOGY_V1;
-	topology.topology_id = topology_id;
+	topology.topology_id = cal.topology;
 
 	ret = q6afe_pack_and_set_param_in_band(port_id,
 					       q6audio_get_port_index(port_id),
@@ -2242,11 +2251,18 @@ static int afe_send_port_topology_id(u16 port_id)
 		goto done;
 	}
 
-	this_afe.topology[index] = topology_id;
+	WRITE_ONCE(this_afe.topology[index], cal.topology);
+#if defined(ACDB_ID_ULTRASOUND_RX) && defined(OPLUS_FEATURE_MM_ULTRASOUND)
+	/* Hostless RX can have a zero routing ID despite a valid ACDB block. */
+	if (port_id == AFE_PORT_ID_TFADSP_RX &&
+	    cal.acdb_id == ACDB_ID_ULTRASOUND_RX &&
+	    cal.topology == AFE_TOPOLOGY_ULTRASOUND_RX)
+		WRITE_ONCE(this_afe.tfa_rx_ultrasound, true);
+#endif
 	rtac_update_afe_topology(port_id);
 done:
 	pr_debug("%s: AFE set topology id 0x%x  enable for port 0x%x ret %d\n",
-			__func__, topology_id, port_id, ret);
+			__func__, cal.topology, port_id, ret);
 	return ret;
 
 }
@@ -3428,6 +3444,8 @@ int afe_tdm_port_start(u16 port_id, struct afe_tdm_port_config *tdm_port,
 		afe_send_port_topology_id(port_id);
 		afe_send_cal(port_id);
 		afe_send_hw_delay(port_id, rate);
+	} else {
+		afe_clear_tfa_route(port_id);
 	}
 
 	/* Start SW MAD module */
@@ -3493,6 +3511,8 @@ int afe_tdm_port_start(u16 port_id, struct afe_tdm_port_config *tdm_port,
 	ret = afe_send_cmd_port_start(port_id);
 
 fail_cmd:
+	if (ret)
+		afe_clear_tfa_route(port_id);
 	return ret;
 }
 EXPORT_SYMBOL(afe_tdm_port_start);
@@ -4244,6 +4264,8 @@ static int __afe_port_start(u16 port_id, union afe_port_config *afe_config,
 		afe_send_port_topology_id(port_id);
 		afe_send_cal(port_id);
 		afe_send_hw_delay(port_id, rate);
+	} else {
+		afe_clear_tfa_route(port_id);
 	}
 
 	/* Start SW MAD module */
@@ -4502,6 +4524,8 @@ static int __afe_port_start(u16 port_id, union afe_port_config *afe_config,
 	ret = afe_send_cmd_port_start(port_id);
 
 fail_cmd:
+	if (ret)
+		afe_clear_tfa_route(port_id);
 	mutex_unlock(&this_afe.afe_cmd_lock);
 	return ret;
 }
@@ -5115,6 +5139,8 @@ int afe_open(u16 port_id,
 	}
 
 fail_cmd:
+	if (ret)
+		afe_clear_tfa_route(port_id);
 	mutex_unlock(&this_afe.afe_cmd_lock);
 	return ret;
 }
@@ -7183,7 +7209,8 @@ int afe_close(int port_id)
 	port_index = afe_get_port_index(port_id);
 	if ((port_index >= 0) && (port_index < AFE_MAX_PORTS)) {
 		this_afe.afe_sample_rates[port_index] = 0;
-		this_afe.topology[port_index] = 0;
+		afe_clear_tfa_route(port_id);
+		WRITE_ONCE(this_afe.topology[port_index], 0);
 		this_afe.dev_acdb_id[port_index] = 0;
 	} else {
 		pr_err("%s: port %d\n", __func__, port_index);
@@ -8804,17 +8831,35 @@ int send_tfa_cal_in_band(void *buf, int cmd_size)
 {
 	struct param_hdr_v3 param_hdr = {0};
 	int port_id = AFE_PORT_ID_TFADSP_RX;
+	int index = q6audio_get_port_index(port_id);
+	int acdb_id, topology, ret;
 
 	if (!buf || cmd_size <= 0 || cmd_size > sizeof(union afe_spkr_prot_config))
 		return -EINVAL;
+	if (index < 0 || index >= AFE_MAX_PORTS)
+		return -EINVAL;
+
+	acdb_id = READ_ONCE(this_afe.dev_acdb_id[index]);
+	topology = READ_ONCE(this_afe.topology[index]);
+	/* SET_RE25C and mute share the same nine-byte command format. */
+	if (cmd_size == 9 && !memcmp(buf, "\x00\x81\x05", 3) &&
+	    READ_ONCE(this_afe.tfa_rx_ultrasound)) {
+		pr_debug("%s: skipping SET_RE25C on ultrasound RX\n", __func__);
+		return 0;
+	}
 
 	param_hdr.module_id = AFE_MODULE_ID_TFADSP_RX;
 	param_hdr.instance_id = INSTANCE_ID_0;
 	param_hdr.param_id = AFE_PARAM_ID_TFADSP_RX_CFG;
 	param_hdr.param_size = cmd_size;
 
-	return q6afe_pack_and_set_param_in_band(port_id,
-			q6audio_get_port_index(port_id), param_hdr, buf);
+	ret = q6afe_pack_and_set_param_in_band(port_id, index, param_hdr, buf);
+	if (ret)
+		pr_warn_ratelimited("%s: port %#x token %d acdb %d topology %#x module %#x param %#x size %d failed: %d\n",
+				    __func__, port_id, index, acdb_id, topology,
+				    param_hdr.module_id, param_hdr.param_id,
+				    cmd_size, ret);
+	return ret;
 }
 
 EXPORT_SYMBOL(send_tfa_cal_in_band);

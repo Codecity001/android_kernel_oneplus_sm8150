@@ -2935,8 +2935,7 @@ enum Tfa98xx_Error tfa98xx_adsp_send_calib_values(struct tfa98xx *tfa98xx)
 		bytes[nr++] = 0x81;
 		bytes[nr++] = 0x05;
 
-		dev_err(&tfa98xx->i2c->dev, "%s: send_tfa_cal_in_band \n", __func__);
-
+		dev_dbg(&tfa98xx->i2c->dev, "%s: send_tfa_cal_in_band\n", __func__);
 		ret = send_tfa_cal_in_band(&bytes[1], sizeof(bytes) - 1);
 
 		bytes[0] = 0;
