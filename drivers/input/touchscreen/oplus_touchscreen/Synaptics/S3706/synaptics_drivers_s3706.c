@@ -447,7 +447,8 @@ static u8 synaptics_trigger_reason(void *chip_data, int gesture_enable, int is_s
         }
 #endif
         ret = touch_i2c_write_byte(chip_info->client, 0xff, 0x0);   /* page 0*/
-        ret = touch_i2c_read_word(chip_info->client, chip_info->reg_info.F01_RMI_DATA_BASE);
+	if (!ret)
+		ret = touch_i2c_read_word(chip_info->client, chip_info->reg_info.F01_RMI_DATA_BASE);
         if (ret < 0) {
                 TPD_INFO("%s, i2c read error, ret = %d\n", __func__, ret);
                 return IRQ_EXCEPTION;
@@ -492,7 +493,8 @@ static u32 synaptics_u32_trigger_reason(void *chip_data, int gesture_enable, int
         }
 #endif
         ret = touch_i2c_write_byte(chip_info->client, 0xff, 0x0);   /* page 0*/
-        ret = touch_i2c_read_word(chip_info->client, chip_info->reg_info.F01_RMI_DATA_BASE);
+	if (!ret)
+		ret = touch_i2c_read_word(chip_info->client, chip_info->reg_info.F01_RMI_DATA_BASE);
         if (ret < 0) {
                 TPD_INFO("%s, i2c read error, ret = %d\n", __func__, ret);
                 return IRQ_EXCEPTION;
@@ -1113,24 +1115,45 @@ static int synaptics_mode_switch(void *chip_data, work_mode mode, bool flag)
 
 static int synaptics_get_gesture_info(void *chip_data, struct gesture_info * gesture)
 {
-        int ret = 0, i, gesture_sign, regswipe;
-        uint8_t gesture_buffer[10];
+	int ret, restore, i, gesture_sign, regswipe;
+	u64 resume_ns;
+	uint8_t gesture_buffer[F12_GESTURE_DETECTION_LEN];
         uint8_t coordinate_buf[25] = {0};
         uint16_t trspoint = 0;
         struct chip_data_s3706 *chip_info = (struct chip_data_s3706 *)chip_data;
 
+	resume_ns = xchg(&chip_info->gesture_resume_ns, 0);
         ret = touch_i2c_write_byte(chip_info->client, 0xff, 0x00);
-        if (ret < 0) {
-                TPD_INFO("failed to transfer the data, ret = %d\n", ret);
-                return -1;
+	if (ret) {
+		TPD_INFO("F12 page select failed, ret = %d\n", ret);
+		return ret;
         }
 
-        ret = touch_i2c_read_block(chip_info->client, chip_info->reg_info.F12_2D_DATA04, 5, &(gesture_buffer[0]));      /*get gesture type*/
+	ret = touch_i2c_read_block(chip_info->client, chip_info->reg_info.F12_2D_DATA04,
+				   sizeof(gesture_buffer), gesture_buffer);
+	if (ret != sizeof(gesture_buffer)) {
+		TPD_INFO("F12 gesture read failed, ret = %d\n", ret);
+		return ret < 0 ? ret : -EIO;
+	}
         gesture_sign = gesture_buffer[0];
-        ret = touch_i2c_write_byte(chip_info->client, 0xff, 0x4);
-        ret = touch_i2c_read_block(chip_info->client, chip_info->reg_info.F51_CUSTOM_DATA_BASE, 25, &(coordinate_buf[0]));      /*get gesture coordinate and swipe type*/
+
+	ret = touch_i2c_write_byte(chip_info->client, 0xff, 0x04);
+	if (!ret)
+		ret = touch_i2c_read_block(chip_info->client,
+					   chip_info->reg_info.F51_CUSTOM_DATA_BASE,
+					   sizeof(coordinate_buf), coordinate_buf);
+	restore = touch_i2c_write_byte(chip_info->client, 0xff, 0x00);
+	if (ret != sizeof(coordinate_buf) || restore) {
+		TPD_INFO("F51 gesture failed, ret = %d, restore = %d\n", ret, restore);
+		/* F12 alone is sufficient to release a held fingerprint. */
+		if (gesture_sign != FINGERPRINT_UP_DETECT) {
+			if (restore)
+				return restore;
+			return ret < 0 ? ret : -EIO;
+		}
+		memset(coordinate_buf, 0, sizeof(coordinate_buf));
+	}
         regswipe = coordinate_buf[24];
-        ret = touch_i2c_write_byte(chip_info->client, 0xff, 0x0);
 
         /*detect the gesture mode*/
 	switch (gesture_sign) {
@@ -1162,8 +1185,15 @@ static int synaptics_get_gesture_info(void *chip_data, struct gesture_info * ges
                         UnkownGesture;
                 break;
 	case SINGLE_TAP:
-			gesture->gesture_type = SingleTap;
-			break;
+		gesture->gesture_type = SingleTap;
+		/*
+		 * The first tap within one doze interval after resume can
+		 * have six empty F51 points. Byte 24 holds swipe flags.
+		 */
+		gesture->tap_position_missing = resume_ns &&
+			ktime_get_boottime_ns() - resume_ns <= 30 * NSEC_PER_MSEC &&
+			!memchr_inv(coordinate_buf, 0, sizeof(coordinate_buf) - 1);
+		break;
 	case FINGERPRINT_DOWN_DETECT:
                 chip_info->is_fp_down = true;
                 gesture->gesture_type = FingerprintDown;
@@ -5896,8 +5926,10 @@ static int synaptics_i2c_suspend(struct device *dev)
 static int synaptics_i2c_resume(struct device *dev)
 {
         struct touchpanel_data *ts = dev_get_drvdata(dev);
+	struct chip_data_s3706 *chip_info = ts->chip_data;
 
         TPD_INFO("%s is called\n", __func__);
+	WRITE_ONCE(chip_info->gesture_resume_ns, ktime_get_boottime_ns());
         tp_i2c_resume(ts);
 
         return 0;

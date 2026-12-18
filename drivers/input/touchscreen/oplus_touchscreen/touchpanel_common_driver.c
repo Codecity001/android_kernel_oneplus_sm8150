@@ -92,13 +92,6 @@ static int pm_qos_state = 0;
 #define PM_QOS_TOUCH_WAKEUP_VALUE 400
 #endif
 
-static int sigle_num = 0;
-static struct timeval tpstart, tpend;
-static int pointx[2] = {0, 0};
-static int pointy[2] = {0, 0};
-
-#define ABS(a, b) ((a - b > 0) ? a - b : b - a)
-
 /*******Part2:declear Area********************************/
 void tp_delta_debug_read_func_another(void);
 
@@ -505,61 +498,65 @@ static void tp_geture_info_transform(struct gesture_info *gesture, struct resolu
     gesture->Point_4th.y   = gesture->Point_4th.y   * resolution_info->LCD_HEIGHT / (resolution_info->max_y);
 }
 
-int sec_double_tap(struct gesture_info *gesture)
+static bool tp_double_tap(struct touchpanel_data *ts, const struct gesture_info *gesture)
 {
-    uint32_t timeuse = 0;
+	struct tp_tap *last = &ts->last_tap;
+	struct Coordinate point = gesture->Point_start;
+	u64 now = ktime_get_boottime_ns();
+	u64 elapsed = now - last->time_ns;
+	bool nearby, match;
 
-    if (sigle_num == 0) {
-        do_gettimeofday(&tpstart);
-        pointx[0] = gesture->Point_start.x;
-        pointy[0] = gesture->Point_start.y;
-        sigle_num++;
-        TPD_DEBUG("first enter double tap\n");
-    } else if (sigle_num == 1) {
-        do_gettimeofday(&tpend);
-        pointx[1] = gesture->Point_start.x;
-        pointy[1] = gesture->Point_start.y;
-        sigle_num = 0;
-        timeuse = 1000000 * (tpend.tv_sec-tpstart.tv_sec) + tpend.tv_usec-tpstart.tv_usec;
-        TPD_DEBUG("timeuse = %d, distance[x] = %d, distance[y] = %d\n", timeuse, ABS(pointx[0], pointx[1]), ABS(pointy[0], pointy[1]));
-        if ((ABS(pointx[0], pointx[1]) < 150) && (ABS(pointy[0], pointy[1]) < 200) && (timeuse < 500000)) {
-            return 1;
-        } else {
-            TPD_DEBUG("not match double tap\n");
-            do_gettimeofday(&tpstart);
-            pointx[0] = gesture->Point_start.x;
-            pointy[0] = gesture->Point_start.y;
-            sigle_num = 1;
-        }
-    }
-    return 0;
+	nearby = abs(last->point.x - point.x) < 150 &&
+		 abs(last->point.y - point.y) < 200;
+	match = nearby && elapsed < 500 * NSEC_PER_MSEC;
+
+	/* Without a first position, use Android's default double-tap window. */
+	if (!nearby && last->position_missing)
+		match = elapsed >= 40 * NSEC_PER_MSEC &&
+			elapsed <= 300 * NSEC_PER_MSEC &&
+			point.x <= ts->resolution_info.LCD_WIDTH &&
+			point.y <= ts->resolution_info.LCD_HEIGHT;
+
+	if (last->time_ns && match) {
+		if (!nearby)
+			TPD_INFO("double tap after empty resume coordinates\n");
+		last->time_ns = 0;
+		return true;
+	}
+
+	last->time_ns = now;
+	last->point = point;
+	last->position_missing = gesture->tap_position_missing;
+	return false;
 }
 
 static void tp_gesture_handle(struct touchpanel_data *ts)
 {
-    struct gesture_info gesture_info_temp;
+	struct gesture_info gesture_info_temp = { 0 };
+	int ret;
 
-	if (((!ts->ts_ops->get_gesture_info) && (!ts->enable_point_auto_change))
-        || ((!ts->ts_ops->get_gesture_info_auto) && ts->enable_point_auto_change)) {
-	TPD_INFO("not support ts->ts_ops->get_gesture_info callback\n");
-	return;
-    }
-
-    memset(&gesture_info_temp, 0, sizeof(struct gesture_info));
-	if (!ts->enable_point_auto_change) {
-	ts->ts_ops->get_gesture_info(ts->chip_data, &gesture_info_temp);
+	if (ts->enable_point_auto_change && ts->ts_ops->get_gesture_info_auto) {
+		ret = ts->ts_ops->get_gesture_info_auto(ts->chip_data, &gesture_info_temp,
+							&ts->resolution_info);
+	} else if (!ts->enable_point_auto_change && ts->ts_ops->get_gesture_info) {
+		ret = ts->ts_ops->get_gesture_info(ts->chip_data, &gesture_info_temp);
 	} else {
-	ts->ts_ops->get_gesture_info_auto(ts->chip_data, &gesture_info_temp, &ts->resolution_info);
+		TPD_INFO("missing gesture callback\n");
+		return;
+	}
+	if (ret < 0) {
+		ts->last_tap.time_ns = 0;
+		return;
 	}
 
-    tp_geture_info_transform(&gesture_info_temp, &ts->resolution_info);
-    if (ts->single_tap_support) {
-        if (gesture_info_temp.gesture_type == SingleTap) {
-            if (sec_double_tap(&gesture_info_temp) == 1) {
-                gesture_info_temp.gesture_type  = DouTap;
-            }
-        }
-    }
+	tp_geture_info_transform(&gesture_info_temp, &ts->resolution_info);
+	if (ts->single_tap_support && gesture_info_temp.gesture_type == SingleTap &&
+	    CHK_BIT(ts->gesture_enable_indep, BIT(DouTap))) {
+		if (tp_double_tap(ts, &gesture_info_temp))
+			gesture_info_temp.gesture_type = DouTap;
+	} else if (gesture_info_temp.gesture_type != UnkownGesture) {
+		ts->last_tap.time_ns = 0;
+	}
 
     TPD_INFO("detect %s gesture\n", gesture_info_temp.gesture_type == DouTap ? "double tap" :
              gesture_info_temp.gesture_type == UpVee ? "up vee" :
@@ -1333,6 +1330,7 @@ static void tp_work_func(struct touchpanel_data *ts)
     } else if (CHK_BIT(cur_event, IRQ_GESTURE)) {
         tp_gesture_handle(ts);
     } else if (CHK_BIT(cur_event, IRQ_EXCEPTION)) {
+	ts->last_tap.time_ns = 0;
         tp_exception_handle(ts);
     } else if (CHK_BIT(cur_event, IRQ_FW_CONFIG)) {
         tp_config_handle(ts);
@@ -7960,6 +7958,7 @@ static int tp_suspend(struct device *dev)
     if (!ts->is_suspended) {
         ts->monitor_data.monitor_down = 0;
         ts->monitor_data.monitor_up = 0;
+	ts->last_tap.time_ns = 0;
         ts->is_suspended = 1;
         ts->suspend_state = TP_SUSPEND_COMPLETE;
     } else {

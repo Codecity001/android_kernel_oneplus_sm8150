@@ -901,6 +901,7 @@ struct chip_data_s3706 {
         bool        rt155_fdreplace_rt59_support;   //means fd RT59 test is replaced by RT155
         bool        report_120hz_support;           //report point use >=120HZ
 		bool        old_firmware_flag_check;           /* flag to check old synaptics firmware */
+	u64         gesture_resume_ns;
         unsigned long rotation_changed_time;        //remember rotation changed time
 };
 

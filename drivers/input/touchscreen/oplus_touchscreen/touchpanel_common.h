@@ -331,6 +331,13 @@ struct gesture_info {
 	struct Coordinate Point_2nd;
 	struct Coordinate Point_3rd;
 	struct Coordinate Point_4th;
+	bool tap_position_missing;
+};
+
+struct tp_tap {
+	u64 time_ns;
+	struct Coordinate point;
+	bool position_missing;
 };
 
 struct point_info {
@@ -930,6 +937,7 @@ struct touchpanel_data {
 	struct button_map      button_map;                  /*virtual_key button area*/
 	struct resolution_info resolution_info;             /*resolution of touchpanel && LCD*/
 	struct gesture_info    gesture;                     /*gesture related info*/
+	struct tp_tap          last_tap;
 	struct touch_major_limit touch_major_limit;         /*used for control touch major reporting area*/
 	struct fp_underscreen_info fp_info;                 /*tp info used for underscreen fingerprint*/
 	struct pen_config		pen_config;
