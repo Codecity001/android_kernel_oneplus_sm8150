@@ -187,7 +187,7 @@ vmlinux_link()
 # ${2} - file to dump raw BTF data into
 gen_btf()
 {
-	local pahole_ver
+	local pahole_ver pahole_flags
 
 	if ! [ -x "$(command -v ${PAHOLE})" ]; then
 		info "BTF" "${1}: pahole (${PAHOLE}) is not available"
@@ -202,7 +202,20 @@ gen_btf()
 
 	info "BTF" ${2}
 	vmlinux_link ${1}
-	LLVM_OBJCOPY=${OBJCOPY} ${PAHOLE} -J ${1}
+	# The v5.10 BTF parser predates tags and 64-bit enums.
+	if [ "$pahole_ver" -ge 124 ]; then
+		pahole_flags="--skip_encoding_btf_enum64"
+	fi
+	if [ "$pahole_ver" -ge 123 ]; then
+		pahole_flags="$pahole_flags --skip_encoding_btf_type_tag"
+	fi
+	if [ "$pahole_ver" -ge 122 ]; then
+		pahole_flags="$pahole_flags --skip_encoding_btf_decl_tag"
+	fi
+	if [ "$pahole_ver" -ge 118 ]; then
+		pahole_flags="$pahole_flags --skip_encoding_btf_vars"
+	fi
+	LLVM_OBJCOPY=${OBJCOPY} ${PAHOLE} -J ${pahole_flags} ${1}
 
 	# Create ${2} which contains just .BTF section but no symbols. Add
 	# SHF_ALLOC because .BTF will be part of the vmlinux image. --strip-all
@@ -383,9 +396,8 @@ fi
 
 btf_vmlinux_bin_o=""
 if [ -n "${CONFIG_DEBUG_INFO_BTF}" ]; then
-	if gen_btf .tmp_vmlinux.btf .btf.vmlinux.bin.o ; then
-		btf_vmlinux_bin_o=.btf.vmlinux.bin.o
-	fi
+	btf_vmlinux_bin_o=.btf.vmlinux.bin.o
+	gen_btf .tmp_vmlinux.btf "$btf_vmlinux_bin_o"
 fi
 
 kallsymso=""
@@ -460,8 +472,8 @@ vmlinux_link vmlinux "${kallsymso}" "${btf_vmlinux_bin_o}"
 
 # fill in BTF IDs
 if [ -n "${CONFIG_DEBUG_INFO_BTF}" ]; then
-info BTFIDS vmlinux
-${RESOLVE_BTFIDS} vmlinux
+	info BTFIDS vmlinux
+	${RESOLVE_BTFIDS} vmlinux
 fi
 
 if [ -n "${CONFIG_BUILDTIME_EXTABLE_SORT}" ]; then

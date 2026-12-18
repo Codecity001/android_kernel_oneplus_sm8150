@@ -8,9 +8,7 @@
 #include <linux/init.h>
 #include <linux/sysfs.h>
 
-/* See scripts/link-vmlinux.sh, gen_btf() func for details */
-extern char __weak __start_BTF[];
-extern char __weak __stop_BTF[];
+#include <asm/sections.h>
 
 static ssize_t
 btf_vmlinux_read(struct file *file, struct kobject *kobj,
@@ -30,10 +28,10 @@ static struct kobject *btf_kobj;
 
 static int __init btf_vmlinux_init(void)
 {
-	bin_attr_btf_vmlinux.size = __stop_BTF - __start_BTF;
-
-	if (!__start_BTF || bin_attr_btf_vmlinux.size == 0)
+	if (!__start_BTF || !__stop_BTF || &__start_BTF[0] == &__stop_BTF[0])
 		return 0;
+
+	bin_attr_btf_vmlinux.size = __stop_BTF - __start_BTF;
 
 	btf_kobj = kobject_create_and_add("btf", kernel_kobj);
 	if (!btf_kobj)
