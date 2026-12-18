@@ -1316,6 +1316,12 @@ send:
 			IPA_RM_RESOURCE_WWAN_0_PROD);
 	}
 	if (ret == -EINPROGRESS) {
+		/* NETDEV_TX_BUSY leaves trans_start at the last packet.
+		 * Exclude idle time only when starting a new activation.
+		 */
+		if (!netif_queue_stopped(dev) &&
+		    !atomic_read(&wwan_ptr->outstanding_pkts))
+			netif_trans_update(dev);
 		netif_stop_queue(dev);
 		spin_unlock_irqrestore(&wwan_ptr->lock, flags);
 		return NETDEV_TX_BUSY;
