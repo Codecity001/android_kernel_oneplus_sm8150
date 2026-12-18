@@ -66,7 +66,9 @@ struct kgsl_drawobj {
  * for easy access
  * @profile_index: Index to store the start/stop ticks in the kernel profiling
  * buffer
-
+ * @submitter: UID owner retained across asynchronous dispatch
+ * @submit_ns: CLOCK_MONOTONIC_RAW at submission
+ * @preempt_count: context switch count at submission
  */
 struct kgsl_drawobj_cmd {
 	struct kgsl_drawobj base;
@@ -80,6 +82,9 @@ struct kgsl_drawobj_cmd {
 	struct kgsl_mem_entry *profiling_buf_entry;
 	uint64_t profiling_buffer_gpuaddr;
 	unsigned int profile_index;
+	unsigned int preempt_count;
+	const struct cred *submitter;
+	u64 submit_ns;
 };
 
 /**

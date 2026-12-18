@@ -25,6 +25,8 @@
  * goes to zero indicating no more pending events.
  */
 
+#include <linux/cred.h>
+#include <trace/events/power.h>
 #include <linux/uaccess.h>
 #include <linux/list.h>
 #include <linux/compat.h>
@@ -76,6 +78,8 @@ void kgsl_drawobj_destroy_object(struct kref *kref)
 		break;
 	case CMDOBJ_TYPE:
 	case MARKEROBJ_TYPE:
+		if (CMDOBJ(drawobj)->submitter)
+			put_cred(CMDOBJ(drawobj)->submitter);
 		kfree(CMDOBJ(drawobj));
 		break;
 	case SPARSEOBJ_TYPE:
@@ -787,6 +791,9 @@ struct kgsl_drawobj_cmd *kgsl_drawobj_cmd_create(struct kgsl_device *device,
 				| KGSL_DRAWOBJ_PROFILING
 				| KGSL_DRAWOBJ_PROFILING_KTIME);
 
+		if (trace_gpu_work_period_enabled() && (type & CMDOBJ_TYPE) &&
+		    !(context->flags & KGSL_CONTEXT_SECURE))
+			cmdobj->submitter = get_current_cred();
 		INIT_LIST_HEAD(&cmdobj->cmdlist);
 		INIT_LIST_HEAD(&cmdobj->memlist);
 	}

@@ -16,13 +16,13 @@
 #include <linux/sched.h>
 #include <linux/jiffies.h>
 #include <linux/err.h>
+#include <trace/events/power.h>
 
 #include "kgsl.h"
 #include "kgsl_sharedmem.h"
 #include "adreno.h"
 #include "adreno_ringbuffer.h"
 #include "adreno_trace.h"
-#include "kgsl_sharedmem.h"
 
 #define DRAWQUEUE_NEXT(_i, _s) (((_i) + 1) % (_s))
 
@@ -569,6 +569,15 @@ static int sendcmd(struct adreno_device *adreno_dev,
 		adreno_dev->profile_index =
 			(adreno_dev->profile_index + 1) %
 			ADRENO_DRAWOBJ_PROFILE_COUNT;
+	}
+
+	cmdobj->submit_ns = 0;
+	if (cmdobj->submitter && adreno_is_a6xx(adreno_dev) &&
+	    test_bit(CMDOBJ_PROFILE, &cmdobj->priv) &&
+	    !test_bit(CMDOBJ_SKIP, &cmdobj->priv) &&
+	    trace_gpu_work_period_enabled()) {
+		cmdobj->preempt_count = READ_ONCE(adreno_dev->preempt.count);
+		cmdobj->submit_ns = ktime_get_raw_ns();
 	}
 
 	ret = adreno_ringbuffer_submitcmd(adreno_dev, cmdobj, NULL);
@@ -2316,8 +2325,53 @@ static void cmdobj_profile_ticks(struct adreno_device *adreno_dev,
 	*retire = entry->retired;
 }
 
+struct adreno_retire_time {
+	u64 ticks;
+	u64 ns;
+};
+
+/*
+ * Anchor the batch to its last completed profile. Reading CP registers
+ * from the CPU at submission can hit the GMU fence during power collapse.
+ * Discard preempted intervals which may include another context's work.
+ */
+static void adreno_gpu_work(struct adreno_device *adreno_dev,
+			    struct kgsl_drawobj_cmd *cmdobj, u64 first, u64 last,
+			    const struct adreno_retire_time *batch)
+{
+	struct user_struct *user;
+	u64 start, end, age, duration;
+
+	if (!cmdobj->submit_ns || cmdobj->fault_recovery ||
+	    test_bit(CMDOBJ_SKIP, &cmdobj->priv) ||
+	    cmdobj->preempt_count != READ_ONCE(adreno_dev->preempt.count) ||
+	    !first || last <= first || last > batch->ticks ||
+	    batch->ticks - last >= 2 * KGSL_RBBMTIMER_CLK_FREQ ||
+	    last - first > KGSL_RBBMTIMER_CLK_FREQ)
+		return;
+
+	age = div_u64((batch->ticks - last) * NSEC_PER_SEC,
+		      KGSL_RBBMTIMER_CLK_FREQ);
+	duration = div_u64((last - first) * NSEC_PER_SEC,
+			   KGSL_RBBMTIMER_CLK_FREQ);
+	if (age + duration > batch->ns)
+		return;
+
+	end = batch->ns - age;
+	start = max(cmdobj->submit_ns, end - duration);
+	user = cmdobj->submitter->user;
+	start = max(start, user->gpu_work_end_ns);
+	if (start >= end)
+		return;
+
+	user->gpu_work_end_ns = end;
+	trace_gpu_work_period(KGSL_DEVICE(adreno_dev)->id, __kuid_val(user->uid),
+			      start, end, end - start);
+}
+
 static void retire_cmdobj(struct adreno_device *adreno_dev,
-		struct kgsl_drawobj_cmd *cmdobj)
+		struct kgsl_drawobj_cmd *cmdobj,
+		const struct adreno_retire_time *batch)
 {
 	struct adreno_dispatcher *dispatcher = &adreno_dev->dispatcher;
 	struct kgsl_drawobj *drawobj = DRAWOBJ(cmdobj);
@@ -2331,6 +2385,9 @@ static void retire_cmdobj(struct adreno_device *adreno_dev,
 
 	if (test_bit(CMDOBJ_PROFILE, &cmdobj->priv))
 		cmdobj_profile_ticks(adreno_dev, cmdobj, &start, &end);
+
+	if (batch->ticks)
+		adreno_gpu_work(adreno_dev, cmdobj, start, end, batch);
 
 	/*
 	 * For A3xx we still get the rptr from the CP_RB_RPTR instead of
@@ -2355,18 +2412,34 @@ static int adreno_dispatch_retire_drawqueue(struct adreno_device *adreno_dev,
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct adreno_dispatcher *dispatcher = &adreno_dev->dispatcher;
+	struct adreno_retire_time batch = { 0 };
+	struct kgsl_drawobj_cmd *anchor = NULL;
+	unsigned int stop = drawqueue->head;
 	int count = 0;
 
-	while (!adreno_drawqueue_is_empty(drawqueue)) {
-		struct kgsl_drawobj_cmd *cmdobj =
-			drawqueue->cmd_q[drawqueue->head];
+	while (stop != drawqueue->tail) {
+		struct kgsl_drawobj_cmd *cmdobj = drawqueue->cmd_q[stop];
 		struct kgsl_drawobj *drawobj = DRAWOBJ(cmdobj);
 
 		if (!kgsl_check_timestamp(device, drawobj->context,
 			drawobj->timestamp))
 			break;
 
-		retire_cmdobj(adreno_dev, cmdobj);
+		if (cmdobj->submit_ns)
+			anchor = cmdobj;
+		stop = DRAWQUEUE_NEXT(stop, ADRENO_DISPATCH_DRAWQUEUE_SIZE);
+	}
+
+	if (anchor && trace_gpu_work_period_enabled()) {
+		u64 first;
+
+		cmdobj_profile_ticks(adreno_dev, anchor, &first, &batch.ticks);
+		batch.ns = ktime_get_raw_ns();
+	}
+
+	while (drawqueue->head != stop) {
+		retire_cmdobj(adreno_dev, drawqueue->cmd_q[drawqueue->head],
+			      &batch);
 
 		dispatcher->inflight--;
 		drawqueue->inflight--;

@@ -36,6 +36,9 @@ struct user_struct {
 	/* Hash table maintenance information */
 	struct hlist_node uidhash_node;
 	kuid_t uid;
+#if IS_ENABLED(CONFIG_QCOM_KGSL)
+	u64 gpu_work_end_ns;
+#endif
 
 #if defined(CONFIG_PERF_EVENTS) || defined(CONFIG_BPF_SYSCALL) || \
     defined(CONFIG_NET)
