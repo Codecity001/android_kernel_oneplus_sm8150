@@ -36,6 +36,7 @@
 #include <asm/cacheflush.h>
 #include <uapi/linux/sched/types.h>
 #include <soc/qcom/boot_stats.h>
+#include <trace/events/gpu_mem.h>
 
 #include "kgsl.h"
 #include "kgsl_debugfs.h"
@@ -401,6 +402,35 @@ static void kgsl_destroy_anon(struct kgsl_memdesc *memdesc)
 	}
 }
 
+static void kgsl_account_gpu_mem(struct kgsl_mem_entry *entry, bool add)
+{
+#ifdef CONFIG_TRACE_GPU_MEM
+	static DEFINE_SPINLOCK(lock);
+	static u64 total;
+	struct kgsl_process_private *priv = entry->priv;
+	u64 size = entry->memdesc.size;
+	unsigned long flags;
+
+	/* Sparse backing is charged separately from its virtual reservation. */
+	if (entry->memdesc.flags & KGSL_MEMFLAGS_SPARSE_VIRT)
+		return;
+
+	/* Keep totals current even when tracing starts after allocation. */
+	spin_lock_irqsave(&lock, flags);
+	if (add) {
+		total += size;
+		priv->gpu_mem_bytes += size;
+	} else {
+		total -= size;
+		priv->gpu_mem_bytes -= size;
+	}
+	trace_gpu_mem_total(KGSL_DEVICE_3D0, 0, total);
+	trace_gpu_mem_total(KGSL_DEVICE_3D0, pid_nr(priv->pid),
+			    priv->gpu_mem_bytes);
+	spin_unlock_irqrestore(&lock, flags);
+#endif
+}
+
 void
 kgsl_mem_entry_destroy(struct kref *kref)
 {
@@ -418,6 +448,8 @@ kgsl_mem_entry_destroy(struct kref *kref)
 	if (!(entry->memdesc.flags & KGSL_MEMFLAGS_SPARSE_VIRT))
 		kgsl_process_sub_stats(entry->priv, memtype,
 			entry->memdesc.size);
+
+	kgsl_account_gpu_mem(entry, false);
 
 	/* Detach from process list */
 	kgsl_mem_entry_detach_process(entry);
@@ -459,6 +491,8 @@ static void kgsl_mem_entry_commit_process(struct kgsl_mem_entry *entry)
 {
 	if (!entry)
 		return;
+
+	kgsl_account_gpu_mem(entry, true);
 
 	spin_lock(&entry->priv->mem_lock);
 	idr_replace(&entry->priv->mem_idr, entry, entry->id);

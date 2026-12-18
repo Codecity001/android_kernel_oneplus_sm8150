@@ -457,6 +457,7 @@ struct kgsl_context {
  * @kobj: Pointer to a kobj for the sysfs directory for this process
  * @debug_root: Pointer to the debugfs root for this process
  * @stats: Memory allocation statistics for this process
+ * @gpu_mem_bytes: Process total for the gpu_mem_total tracepoint
  * @gpumem_mapped: KGSL memory mapped in the process address space
  * @syncsource_idr: sync sources created by this process
  * @syncsource_lock: Spinlock to protect the syncsource idr
@@ -480,6 +481,9 @@ struct kgsl_process_private {
 		atomic64_t cur;
 		atomic64_t max;
 	} stats[KGSL_MEM_ENTRY_MAX];
+#ifdef CONFIG_TRACE_GPU_MEM
+	u64 gpu_mem_bytes;
+#endif
 	atomic64_t gpumem_mapped;
 	struct idr syncsource_idr;
 	spinlock_t syncsource_lock;
