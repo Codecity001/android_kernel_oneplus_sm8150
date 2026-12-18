@@ -475,7 +475,7 @@ int msm_qti_pp_send_chmix_cfg_cmd(int port_id, int copp_idx,
 		if (rc) {
 			pr_err("%s: send params failed rc=%d\n", __func__, rc);
 			kfree(params_value);
-			return -EINVAL;
+			return rc;
 		}
 	}
 	kfree(params_value);

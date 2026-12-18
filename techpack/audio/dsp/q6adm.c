@@ -11,6 +11,7 @@
  * GNU General Public License for more details.
  */
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/wait.h>
 #include <linux/sched.h>
@@ -88,6 +89,8 @@ struct adm_ctl {
 	void *apr;
 
 	struct adm_copp copp;
+	struct mutex pspd_lock[AFE_MAX_PORTS];
+	atomic_t pspd_stat[AFE_MAX_PORTS][MAX_COPPS_PER_PORT];
 
 	atomic_t matrix_map_stat;
 	wait_queue_head_t matrix_map_wait;
@@ -487,6 +490,47 @@ static int adm_populate_channel_weight(u16 *ptr,
 }
 
 /*
+ * PSPD commands share the COPP token with unrelated ADM requests. Keep
+ * their replies separate and serialize mixer updates on the same port.
+ * A negative opcode identifies the pending request until the DSP replies.
+ */
+static int adm_send_pspd_params(struct apr_hdr *hdr, int port_idx, int copp_idx)
+{
+	atomic_t *status = &this_adm.pspd_stat[port_idx][copp_idx];
+	int pending = -(int)hdr->opcode;
+	int ret;
+
+	mutex_lock(&this_adm.pspd_lock[port_idx]);
+	hdr->token = port_idx << 16 | copp_idx;
+	atomic_set(status, pending);
+	ret = apr_send_pkt(this_adm.apr, (uint32_t *)hdr);
+	if (ret < 0) {
+		pr_err("%s: port %#x send failed: %d\n", __func__,
+		       hdr->src_port, ret);
+		goto out;
+	}
+
+	if (!wait_event_timeout(this_adm.copp.wait[port_idx][copp_idx],
+				atomic_read(status) != pending,
+				msecs_to_jiffies(TIMEOUT_MS))) {
+		pr_err("%s: port %#x timed out\n", __func__, hdr->src_port);
+		ret = -ETIMEDOUT;
+		goto out;
+	}
+
+	ret = atomic_read(status);
+	if (ret > 0) {
+		pr_err("%s: port %#x DSP returned %s\n", __func__,
+		       hdr->src_port, adsp_err_get_err_str(ret));
+		ret = adsp_err_get_lnx_err_code(ret);
+	}
+out:
+	atomic_set(status, 0);
+	mutex_unlock(&this_adm.pspd_lock[port_idx]);
+	return ret;
+}
+
+/*
  * adm_programable_channel_mixer
  *
  * Receives port_id, copp_idx, session_id, session_type, ch_mixer
@@ -675,7 +719,6 @@ int adm_programable_channel_mixer(int port_id, int copp_idx, int session_id,
 	adm_params->hdr.dest_domain = APR_DOMAIN_ADSP;
 	adm_params->hdr.dest_port =
 			atomic_read(&this_adm.copp.id[port_idx][copp_idx]);
-	adm_params->hdr.token = port_idx << 16 | copp_idx;
 	adm_params->hdr.opcode = ADM_CMD_SET_PSPD_MTMX_STRTR_PARAMS_V5;
 	adm_params->hdr.pkt_size = sz;
 	adm_params->payload_addr_lsw = 0;
@@ -688,26 +731,7 @@ int adm_programable_channel_mixer(int port_id, int copp_idx, int session_id,
 		pr_debug("%s: adm_params[%d] = 0x%x\n",
 			__func__, index, (unsigned int)ptr[index]);
 
-	atomic_set(&this_adm.copp.stat[port_idx][copp_idx], 0);
-	ret = apr_send_pkt(this_adm.apr, (uint32_t *)adm_params);
-	if (ret < 0) {
-		pr_err("%s: Set params failed port %d rc %d\n", __func__,
-			port_id, ret);
-		ret = -EINVAL;
-		goto fail_cmd;
-	}
-
-	ret = wait_event_timeout(this_adm.copp.wait[port_idx][copp_idx],
-			atomic_read(
-			&this_adm.copp.stat[port_idx][copp_idx]) >= 0,
-			msecs_to_jiffies(TIMEOUT_MS));
-	if (!ret) {
-		pr_err("%s: set params timed out port = %d\n",
-			__func__, port_id);
-		ret = -ETIMEDOUT;
-		goto fail_cmd;
-	}
-	ret = 0;
+	ret = adm_send_pspd_params(&adm_params->hdr, port_idx, copp_idx);
 fail_cmd:
 	kfree(adm_params);
 
@@ -762,7 +786,6 @@ int adm_set_stereo_to_custom_stereo(int port_id, int copp_idx,
 	adm_params->hdr.dest_svc = APR_SVC_ADM;
 	adm_params->hdr.dest_domain = APR_DOMAIN_ADSP;
 	adm_params->hdr.dest_port = 0; /* Ignored */;
-	adm_params->hdr.token = port_idx << 16 | copp_idx;
 	adm_params->hdr.opcode = ADM_CMD_SET_PSPD_MTMX_STRTR_PARAMS_V5;
 	adm_params->payload_addr_lsw = 0;
 	adm_params->payload_addr_msw = 0;
@@ -778,37 +801,7 @@ int adm_set_stereo_to_custom_stereo(int port_id, int copp_idx,
 	pr_debug("%s: deviceid %d, session_id %d, src_port %d, dest_port %d\n",
 		__func__, adm_params->deviceid, adm_params->sessionid,
 		adm_params->hdr.src_port, adm_params->hdr.dest_port);
-	atomic_set(&this_adm.copp.stat[port_idx][copp_idx], -1);
-	rc = apr_send_pkt(this_adm.apr, (uint32_t *)adm_params);
-	if (rc < 0) {
-		pr_err("%s: Set params failed port = 0x%x rc %d\n",
-			__func__, port_id, rc);
-		rc = -EINVAL;
-		goto set_stereo_to_custom_stereo_return;
-	}
-	/* Wait for the callback */
-	rc = wait_event_timeout(this_adm.copp.wait[port_idx][copp_idx],
-				atomic_read(&this_adm.copp.stat
-				[port_idx][copp_idx]) >= 0,
-				msecs_to_jiffies(TIMEOUT_MS));
-	if (!rc) {
-		pr_err("%s: Set params timed out port = 0x%x\n", __func__,
-			port_id);
-		rc = -EINVAL;
-		goto set_stereo_to_custom_stereo_return;
-	} else if (atomic_read(&this_adm.copp.stat
-				[port_idx][copp_idx]) > 0) {
-		pr_err("%s: DSP returned error[%s]\n", __func__,
-			adsp_err_get_err_str(atomic_read(
-			&this_adm.copp.stat
-			[port_idx][copp_idx])));
-		rc = adsp_err_get_lnx_err_code(
-				atomic_read(&this_adm.copp.stat
-					[port_idx][copp_idx]));
-		goto set_stereo_to_custom_stereo_return;
-	}
-	rc = 0;
-set_stereo_to_custom_stereo_return:
+	rc = adm_send_pspd_params(&adm_params->hdr, port_idx, copp_idx);
 	kfree(adm_params);
 	return rc;
 }
@@ -861,7 +854,6 @@ int adm_set_custom_chmix_cfg(int port_id, int copp_idx,
 	adm_params->hdr.dest_svc = APR_SVC_ADM;
 	adm_params->hdr.dest_domain = APR_DOMAIN_ADSP;
 	adm_params->hdr.dest_port = 0; /* Ignored */;
-	adm_params->hdr.token = port_idx << 16 | copp_idx;
 	adm_params->hdr.opcode = ADM_CMD_SET_PSPD_MTMX_STRTR_PARAMS_V6;
 	adm_params->payload_addr_lsw = 0;
 	adm_params->payload_addr_msw = 0;
@@ -877,38 +869,7 @@ int adm_set_custom_chmix_cfg(int port_id, int copp_idx,
 	pr_debug("%s: deviceid %d, session_id %d, src_port %d, dest_port %d\n",
 		__func__, adm_params->deviceid, adm_params->sessionid,
 		adm_params->hdr.src_port, adm_params->hdr.dest_port);
-	atomic_set(&this_adm.copp.stat[port_idx][copp_idx], -1);
-	rc = apr_send_pkt(this_adm.apr, (uint32_t *)adm_params);
-	if (rc < 0) {
-		pr_err("%s: Set params failed port = 0x%x rc %d\n",
-			__func__, port_id, rc);
-		rc = -EINVAL;
-		goto exit;
-	}
-	/* Wait for the callback */
-	rc = wait_event_timeout(this_adm.copp.wait[port_idx][copp_idx],
-				atomic_read(&this_adm.copp.stat
-				[port_idx][copp_idx]),
-				msecs_to_jiffies(TIMEOUT_MS));
-	if (!rc) {
-		pr_err("%s: Set params timed out port = 0x%x\n", __func__,
-			port_id);
-		rc = -EINVAL;
-		goto exit;
-	} else if (atomic_read(&this_adm.copp.stat
-				[port_idx][copp_idx]) > 0) {
-		pr_err("%s: DSP returned error[%s]\n", __func__,
-			adsp_err_get_err_str(atomic_read(
-				&this_adm.copp.stat
-				[port_idx][copp_idx])));
-		rc = adsp_err_get_lnx_err_code(
-				atomic_read(&this_adm.copp.stat
-					[port_idx][copp_idx]));
-		goto exit;
-	}
-
-	rc = 0;
-exit:
+	rc = adm_send_pspd_params(&adm_params->hdr, port_idx, copp_idx);
 	kfree(adm_params);
 	return rc;
 }
@@ -1515,6 +1476,16 @@ static int adm_process_get_topo_list_response(u32 opcode, int copp_idx,
 	return 0;
 }
 
+static void adm_reset_pspd(int port_idx, int copp_idx)
+{
+	atomic_t *status = &this_adm.pspd_stat[port_idx][copp_idx];
+	int pending = atomic_read(status);
+
+	if (pending < 0 && pending != -ENETRESET &&
+	    atomic_cmpxchg(status, pending, -ENETRESET) == pending)
+		wake_up(&this_adm.copp.wait[port_idx][copp_idx]);
+}
+
 static void adm_reset_data(void)
 {
 	int i, j;
@@ -1531,6 +1502,7 @@ static void adm_reset_data(void)
 				   0);
 			atomic_set(&this_adm.copp.stat[i][j],
 				   0);
+			adm_reset_pspd(i, j);
 			atomic_set(&this_adm.copp.rate[i][j],
 				   0);
 			atomic_set(
@@ -1726,14 +1698,17 @@ static int32_t adm_callback(struct apr_client_data *data, void *priv)
 				}
 				break;
 			case ADM_CMD_SET_PSPD_MTMX_STRTR_PARAMS_V5:
-			case ADM_CMD_SET_PSPD_MTMX_STRTR_PARAMS_V6:
-				pr_debug("%s:callback received PSPD MTMX, wake up\n",
-					__func__);
-				atomic_set(&this_adm.copp.stat[port_idx]
-						[copp_idx], payload[1]);
-				wake_up(
-				&this_adm.copp.wait[port_idx][copp_idx]);
+			case ADM_CMD_SET_PSPD_MTMX_STRTR_PARAMS_V6: {
+				atomic_t *status = &this_adm.pspd_stat[port_idx][copp_idx];
+				int pending = -(int)payload[0];
+
+				if (atomic_cmpxchg(status, pending, payload[1]) == pending) {
+					pr_debug("%s: PSPD reply port %d copp %d\n",
+						 __func__, port_idx, copp_idx);
+					wake_up(&this_adm.copp.wait[port_idx][copp_idx]);
+				}
 				break;
+			}
 			case ADM_CMD_GET_PP_TOPO_MODULE_LIST:
 			case ADM_CMD_GET_PP_TOPO_MODULE_LIST_V2:
 				pr_debug("%s:ADM_CMD_GET_PP_TOPO_MODULE_LIST\n",
@@ -5280,6 +5255,7 @@ int __init adm_init(void)
 	init_waitqueue_head(&this_adm.adm_wait);
 
 	for (i = 0; i < AFE_MAX_PORTS; i++) {
+		mutex_init(&this_adm.pspd_lock[i]);
 		for (j = 0; j < MAX_COPPS_PER_PORT; j++) {
 			atomic_set(&this_adm.copp.id[i][j], RESET_COPP_ID);
 			init_waitqueue_head(&this_adm.copp.wait[i][j]);

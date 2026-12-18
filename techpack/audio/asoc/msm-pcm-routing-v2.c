@@ -913,8 +913,7 @@ int msm_pcm_routing_send_chmix_cfg(int fe_id, int ip_channel_cnt,
 				int op_channel_cnt, int *ch_wght_coeff,
 				int session_type, int stream_type)
 {
-
-	int rc = 0, idx = 0;
+	int ret = 0, rc, idx;
 	int be_index = 0, port_id;
 	unsigned int session_id = 0;
 
@@ -946,17 +945,19 @@ int msm_pcm_routing_send_chmix_cfg(int fe_id, int ip_channel_cnt,
 				session_copp_map[fe_id][session_type][be_index];
 			if (!test_bit(idx, &copp))
 				continue;
-			msm_qti_pp_send_chmix_cfg_cmd(port_id, idx,
-						session_id, ip_channel_cnt,
-						op_channel_cnt, ch_wght_coeff,
-						session_type, stream_type);
-			if (rc < 0)
-				pr_err("%s: err setting channel mix config\n",
-					__func__);
+			rc = msm_qti_pp_send_chmix_cfg_cmd(port_id, idx,
+					session_id, ip_channel_cnt, op_channel_cnt,
+					ch_wght_coeff, session_type, stream_type);
+			if (rc < 0) {
+				pr_err("%s: port %#x copp %d failed: %d\n",
+				       __func__, port_id, idx, rc);
+				if (!ret)
+					ret = rc;
+			}
 		}
 	}
 
-	return 0;
+	return ret;
 }
 EXPORT_SYMBOL(msm_pcm_routing_send_chmix_cfg);
 
@@ -1575,10 +1576,9 @@ static u32 msm_pcm_routing_get_voc_sessionid(u16 val)
 static int msm_pcm_routing_channel_mixer(int fe_id, bool perf_mode,
 				int dspst_id, int stream_type)
 {
-	int copp_idx = 0;
 	int sess_type = 0;
-	int i = 0, j = 0, be_id;
-	int ret = 0;
+	int i, be_id;
+	int ret = 0, rc;
 
 	if (fe_id >= MSM_FRONTEND_DAI_MM_SIZE) {
 		pr_err("%s: invalid FE %d\n", __func__, fe_id);
@@ -1612,18 +1612,16 @@ static int msm_pcm_routing_channel_mixer(int fe_id, bool perf_mode,
 			&msm_bedais[be_id].fe_sessions[0])) {
 			unsigned long copp =
 				session_copp_map[fe_id][sess_type][be_id];
-			for (j = 0; j < MAX_COPPS_PER_PORT; j++) {
-				if (test_bit(j, &copp)) {
-					copp_idx = j;
-					break;
-				}
-			}
+			int copp_idx = find_first_bit(&copp, MAX_COPPS_PER_PORT);
+
+			if (copp_idx == MAX_COPPS_PER_PORT)
+				continue;
 
 			pr_debug("%s: fe %d, be %d, channel %d, copp %d\n",
 				__func__,
 				fe_id, be_id, msm_bedais[be_id].channel,
 				copp_idx);
-			ret = adm_programable_channel_mixer(
+			rc = adm_programable_channel_mixer(
 #ifdef OPLUS_ARCH_EXTENDS
 					get_port_id(msm_bedais[be_id].port_id),
 #else /* OPLUS_ARCH_EXTENDS */
@@ -1631,6 +1629,8 @@ static int msm_pcm_routing_channel_mixer(int fe_id, bool perf_mode,
 #endif /* OPLUS_ARCH_EXTENDS */
 					copp_idx, dspst_id, sess_type,
 					channel_mixer + fe_id, i);
+			if (rc < 0 && !ret)
+				ret = rc;
 		}
 	}
 
@@ -1807,10 +1807,13 @@ int msm_pcm_routing_reg_phy_stream_v2(int fedai_id, int perf_mode,
 				      int dspst_id, int stream_type,
 				      struct msm_pcm_routing_evt event_info)
 {
-	if (msm_pcm_routing_reg_phy_stream(fedai_id, perf_mode, dspst_id,
-				       stream_type)) {
-		pr_err("%s: failed to reg phy stream\n", __func__);
-		return -EINVAL;
+	int ret;
+
+	ret = msm_pcm_routing_reg_phy_stream(fedai_id, perf_mode, dspst_id,
+					     stream_type);
+	if (ret) {
+		pr_err("%s: failed to reg phy stream: %d\n", __func__, ret);
+		return ret;
 	}
 
 	if (stream_type == SNDRV_PCM_STREAM_PLAYBACK)
