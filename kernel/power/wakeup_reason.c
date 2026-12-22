@@ -322,6 +322,10 @@ static ssize_t last_suspend_time_show(struct kobject *kobj,
 	suspend_resume_time =
 		ktime_to_timespec64(ktime_sub(curr_monotime, last_monotime));
 
+	/* Prevent a negative duration when read during a suspend transition. */
+	if (suspend_resume_time.tv_sec < 0)
+		suspend_resume_time = ns_to_timespec64(0);
+
 	/* Export suspend_resume_time and sleep_time in pair here. */
 	return sprintf(buf, "%llu.%09lu %llu.%09lu\n",
 		       (unsigned long long)suspend_resume_time.tv_sec,
