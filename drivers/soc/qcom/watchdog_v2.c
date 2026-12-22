@@ -17,6 +17,7 @@
 #include <linux/slab.h>
 #include <linux/jiffies.h>
 #include <linux/kthread.h>
+#include <linux/kmsg_dump.h>
 #include <linux/mutex.h>
 #include <linux/sched.h>
 #include <linux/interrupt.h>
@@ -544,6 +545,7 @@ static irqreturn_t wdog_bark_handler(int irq, void *dev_id)
 			(unsigned long) wdog_dd->last_pet, nanosec_rem / 1000);
 	if (wdog_dd->do_ipi_ping)
 		dump_cpu_alive_mask(wdog_dd);
+	kmsg_dump(KMSG_DUMP_EMERG);
 	msm_trigger_wdog_bite();
 	panic("Failed to cause a watchdog bite! - Falling back to kernel panic!");
 	return IRQ_HANDLED;
