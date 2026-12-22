@@ -64,8 +64,9 @@ static void scm_disable_sdi(void);
  * Runtime could be only changed value once.
  * There is no API from TZ to re-enable the registers.
  * So the SDI cannot be re-enabled when it already by-passed.
+ * Boot with msm_poweroff.download_mode=1 to collect a full dump over USB.
  */
-static int download_mode = 1;
+static int download_mode;
 static bool force_warm_reboot;
 
 static int in_panic;
