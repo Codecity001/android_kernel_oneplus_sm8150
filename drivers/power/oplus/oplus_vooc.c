@@ -878,7 +878,7 @@ static void oplus_vooc_fastchg_func(struct work_struct *work)
 	int abnormal_dis_cnt = 0;
 #ifdef OPLUS_CUSTOM_OP_DEF
 	int skin_temp = 0;
-	bool is_skin_temp_high = 0;
+	static bool is_skin_temp_high;
 #endif
 
 	usleep_range(2000, 2000);
