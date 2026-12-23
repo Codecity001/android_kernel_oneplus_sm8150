@@ -568,7 +568,8 @@ static ssize_t OISwrite(struct file *p_file,
 	switch (data) {
 	case 0:
 		CAM_INFO(CAM_OIS, "OIS thread destory");
-		kthread_stop(test_task);
+		if (test_task)
+			kthread_stop(test_task);
 		test_task = NULL;
 		break;
 	case 1:
