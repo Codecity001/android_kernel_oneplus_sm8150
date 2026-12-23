@@ -150,23 +150,23 @@ static bool current_is_untrusted_root(void)
 	       (magisk_sid && tsec->sid == magisk_sid);
 }
 
-static int bb_file_permission(struct file *file, int mask)
+static int bb_check(const char *why, struct file *file, struct inode *inode, unsigned int cmd_opt)
 {
-	struct inode *inode;
-
-	if (likely(!current_is_untrusted_root()))
+	if (likely(!S_ISBLK(inode->i_mode)) || !current_is_untrusted_root())
 		return 0;
-
-	if (!(mask & MAY_WRITE)) return 0;
-	if (!file) return 0;
-
-	inode = file_inode(file);
-	if (likely(!S_ISBLK(inode->i_mode))) return 0;
 
 	if (allow_has(inode->i_rdev) || reverse_allow_match_and_cache(inode->i_rdev))
 		return 0;
 
-	return deny("write to protected partition", file, inode, 0);
+	return deny(why, file, inode, cmd_opt);
+}
+
+static int bb_file_permission(struct file *file, int mask)
+{
+	if (!(mask & MAY_WRITE))
+		return 0;
+
+	return bb_check("write to protected partition", file, file_inode(file), 0);
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6,9,0)
@@ -175,19 +175,7 @@ static int bb_inode_setattr(struct mnt_idmap *idmap, struct dentry *dentry, stru
 static int bb_inode_setattr(struct dentry *dentry, struct iattr *iattr)
 #endif
 {
-	struct inode *inode;
-
-	if (likely(!current_is_untrusted_root()))
-		return 0;
-
-	inode = d_inode(dentry);
-
-	if (likely(!S_ISBLK(inode->i_mode))) return 0;
-
-	if (allow_has(inode->i_rdev) || reverse_allow_match_and_cache(inode->i_rdev))
-		return 0;
-
-	return deny("setattr on protected partition", 0, inode, 0);
+	return bb_check("setattr on protected partition", NULL, d_inode(dentry), 0);
 }
 
 static inline bool is_destructive_ioctl(unsigned int cmd)
@@ -211,22 +199,10 @@ static inline bool is_destructive_ioctl(unsigned int cmd)
 
 static int bb_file_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-	struct inode *inode;
-
-	if (!file) return 0;
-	inode = file_inode(file);
-	if (likely(!S_ISBLK(inode->i_mode))) return 0;
-
 	if (!is_destructive_ioctl(cmd))
 		return 0;
 
-	if (likely(!current_is_untrusted_root()))
-		return 0;
-
-	if (allow_has(inode->i_rdev) || reverse_allow_match_and_cache(inode->i_rdev))
-		return 0;
-
-	return deny("destructive ioctl on protected partition", file, inode, cmd);
+	return bb_check("destructive ioctl on protected partition", file, file_inode(file), cmd);
 }
 
 #ifdef BB_HAS_IOCTL_COMPAT
