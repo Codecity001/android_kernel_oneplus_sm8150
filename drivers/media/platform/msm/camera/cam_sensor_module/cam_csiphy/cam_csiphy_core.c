@@ -226,7 +226,7 @@ int32_t cam_cmd_buf_parser(struct csiphy_device *csiphy_dev,
 		CAM_ERR(CAM_CSIPHY,
 			"Not enough buffer provided for cam_cisphy_info");
 		rc = -EINVAL;
-		goto rel_pkt_buf;
+		goto rel_cmd_buf;
 	}
 
 	cmd_buf = (uint32_t *)generic_ptr;
@@ -256,6 +256,7 @@ int32_t cam_cmd_buf_parser(struct csiphy_device *csiphy_dev,
 		cam_csiphy_update_secure_info(csiphy_dev,
 			cam_cmd_csiphy_info, cfg_dev);
 
+rel_cmd_buf:
 	if (cam_mem_put_cpu_buf(cmd_desc->mem_handle))
 		CAM_WARN(CAM_CSIPHY, "Failed to put cmd buffer: 0x%x",
 			cmd_desc->mem_handle);
