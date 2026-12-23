@@ -93,6 +93,16 @@ static int cam_ife_notify_safe_lut_scm(bool safe_trigger)
 	return rc;
 }
 
+static void cam_ife_mgr_put_safe_lut(void)
+{
+	mutex_lock(&g_ife_hw_mgr.ctx_mutex);
+	if (!atomic_dec_return(&g_ife_hw_mgr.active_ctx_cnt) &&
+		cam_ife_notify_safe_lut_scm(CAM_IFE_SAFE_DISABLE))
+		CAM_ERR(CAM_ISP,
+			"SAFE SCM call failed:Check TZ/HYP dependency");
+	mutex_unlock(&g_ife_hw_mgr.ctx_mutex);
+}
+
 static int cam_ife_mgr_get_hw_caps(void *hw_mgr_priv,
 	void *hw_caps_args)
 {
@@ -2870,16 +2880,7 @@ static int cam_ife_mgr_stop_hw(void *hw_mgr_priv, void *stop_hw_args)
 	CAM_DBG(CAM_ISP,
 		"Stop success for ctx id:%d rc :%d", ctx->ctx_index, rc);
 
-	mutex_lock(&g_ife_hw_mgr.ctx_mutex);
-	if (!atomic_dec_return(&g_ife_hw_mgr.active_ctx_cnt)) {
-		rc = cam_ife_notify_safe_lut_scm(CAM_IFE_SAFE_DISABLE);
-		if (rc) {
-			CAM_ERR(CAM_ISP,
-				"SAFE SCM call failed:Check TZ/HYP dependency");
-			rc = 0;
-		}
-	}
-	mutex_unlock(&g_ife_hw_mgr.ctx_mutex);
+	cam_ife_mgr_put_safe_lut();
 
 end:
 	return rc;
@@ -3094,6 +3095,8 @@ static int cam_ife_mgr_start_hw(void *hw_mgr_priv, void *start_hw_args)
 			CAM_ERR(CAM_ISP,
 				"SAFE SCM call failed:Check TZ/HYP dependency");
 			rc = -EFAULT;
+			atomic_dec(&g_ife_hw_mgr.active_ctx_cnt);
+			mutex_unlock(&g_ife_hw_mgr.ctx_mutex);
 			goto deinit_hw;
 		}
 	}
@@ -3216,7 +3219,7 @@ cdm_streamoff:
 	cam_cdm_stream_off(ctx->cdm_handle);
 
 safe_disable:
-	cam_ife_notify_safe_lut_scm(CAM_IFE_SAFE_DISABLE);
+	cam_ife_mgr_put_safe_lut();
 
 deinit_hw:
 	cam_ife_hw_mgr_deinit_hw(ctx);
