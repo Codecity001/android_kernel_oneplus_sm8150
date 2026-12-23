@@ -216,22 +216,12 @@ static int bb_file_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	return bb_check("destructive ioctl on protected partition", file, file_inode(file), cmd);
 }
 
-#ifdef BB_HAS_IOCTL_COMPAT
-static int bb_file_ioctl_compat(struct file *file, unsigned int cmd, unsigned long arg)
-{
-	return bb_file_ioctl(file, cmd, arg);
-}
-#endif
-
 static struct security_hook_list bb_hooks[] = {
 	LSM_HOOK_INIT(file_permission,      bb_file_permission),
 	LSM_HOOK_INIT(mmap_file,            bb_mmap_file),
 	LSM_HOOK_INIT(file_ioctl,           bb_file_ioctl),
+	LSM_HOOK_INIT(file_ioctl_compat,    bb_file_ioctl),
 	LSM_HOOK_INIT(inode_setattr,        bb_inode_setattr),
-
-#ifdef BB_HAS_IOCTL_COMPAT
-	LSM_HOOK_INIT(file_ioctl_compat,    bb_file_ioctl_compat),
-#endif
 };
 
 static int __init bbg_init(void)
