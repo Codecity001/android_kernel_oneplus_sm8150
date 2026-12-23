@@ -399,7 +399,14 @@ int cam_mem_mgr_cache_ops(struct cam_mem_cache_ops_cmd *cmd)
 			cache_dir = DMA_FROM_DEVICE;
 			break;
 		case CAM_MEM_CLEAN_INV_CACHE:
-			cache_dir = DMA_BIDIRECTIONAL;
+			/* An invalidation drops what was not cleaned before */
+			rc = dma_buf_end_cpu_access(tbl.bufq[idx].dma_buf,
+				DMA_TO_DEVICE);
+			if (rc) {
+				CAM_ERR(CAM_MEM, "dma clean failed rc=%d", rc);
+				goto end;
+			}
+			cache_dir = DMA_FROM_DEVICE;
 			break;
 		default:
 			CAM_ERR(CAM_MEM,
@@ -412,9 +419,7 @@ int cam_mem_mgr_cache_ops(struct cam_mem_cache_ops_cmd *cmd)
 		goto end;
 	}
 
-	rc = dma_buf_begin_cpu_access(tbl.bufq[idx].dma_buf,
-		(cmd->mem_cache_ops == CAM_MEM_CLEAN_INV_CACHE) ?
-		DMA_BIDIRECTIONAL : DMA_TO_DEVICE);
+	rc = dma_buf_begin_cpu_access(tbl.bufq[idx].dma_buf, DMA_TO_DEVICE);
 	if (rc) {
 		CAM_ERR(CAM_MEM, "dma begin access failed rc=%d", rc);
 		goto end;
