@@ -11,6 +11,7 @@
 #include <linux/version.h>
 #include <linux/cred.h>
 #include <linux/mm.h>
+#include <linux/mman.h>
 #include <linux/dcache.h>
 #include <linux/hashtable.h>
 
@@ -169,6 +170,16 @@ static int bb_file_permission(struct file *file, int mask)
 	return bb_check("write to protected partition", file, file_inode(file), 0);
 }
 
+/* Writes through a shared mapping reach the device without file_permission. */
+static int bb_mmap_file(struct file *file, unsigned long reqprot,
+			unsigned long prot, unsigned long flags)
+{
+	if (!file || !(file->f_mode & FMODE_WRITE) || (flags & MAP_TYPE) == MAP_PRIVATE)
+		return 0;
+
+	return bb_check("shared mapping of protected partition", file, file_inode(file), 0);
+}
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6,9,0)
 static int bb_inode_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct iattr *iattr)
 #else
@@ -214,6 +225,7 @@ static int bb_file_ioctl_compat(struct file *file, unsigned int cmd, unsigned lo
 
 static struct security_hook_list bb_hooks[] = {
 	LSM_HOOK_INIT(file_permission,      bb_file_permission),
+	LSM_HOOK_INIT(mmap_file,            bb_mmap_file),
 	LSM_HOOK_INIT(file_ioctl,           bb_file_ioctl),
 	LSM_HOOK_INIT(inode_setattr,        bb_inode_setattr),
 
