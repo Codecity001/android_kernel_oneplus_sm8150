@@ -1579,7 +1579,7 @@ int cam_smmu_reserve_sec_heap(int32_t smmu_hdl,
 	if (IS_ERR_OR_NULL(secheap_buf->attach)) {
 		rc = PTR_ERR(secheap_buf->attach);
 		CAM_ERR(CAM_SMMU, "Error: dma buf attach failed");
-		goto err_put;
+		goto err_out;
 	}
 
 	secheap_buf->table = dma_buf_map_attachment(secheap_buf->attach,
@@ -1599,6 +1599,7 @@ int cam_smmu_reserve_sec_heap(int32_t smmu_hdl,
 		IOMMU_READ | IOMMU_WRITE);
 	if (size != sec_heap_iova_len) {
 		CAM_ERR(CAM_SMMU, "IOMMU mapping failed");
+		rc = -ENOMEM;
 		goto err_unmap_sg;
 	}
 
@@ -1616,8 +1617,6 @@ err_unmap_sg:
 err_detach:
 	dma_buf_detach(secheap_buf->buf,
 		secheap_buf->attach);
-err_put:
-	dma_buf_put(secheap_buf->buf);
 err_out:
 	mutex_unlock(&iommu_cb_set.cb_info[idx].lock);
 	return rc;
@@ -1737,10 +1736,10 @@ static int cam_smmu_map_buffer_validate(struct dma_buf *buf,
 		size = iommu_map_sg(domain, iova, table->sgl, table->nents,
 				IOMMU_READ | IOMMU_WRITE);
 
-		if (size < 0) {
+		if (!size) {
 			CAM_ERR(CAM_SMMU, "IOMMU mapping failed");
 			rc = cam_smmu_free_iova(iova,
-				size, iommu_cb_set.cb_info[idx].handle);
+				*len_ptr, iommu_cb_set.cb_info[idx].handle);
 			if (rc)
 				CAM_ERR(CAM_SMMU, "IOVA free failed");
 			rc = -ENOMEM;
