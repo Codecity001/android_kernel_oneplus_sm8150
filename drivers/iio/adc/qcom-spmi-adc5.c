@@ -304,24 +304,13 @@ static int adc_wait_eoc(struct adc_chip *adc)
 {
 	int ret;
 
-	if (adc->poll_eoc) {
-		ret = adc_poll_wait_eoc(adc, true);
-		if (ret < 0) {
-			pr_err("EOC bit not set\n");
-			return ret;
-		}
-	} else {
-		ret = wait_for_completion_timeout(&adc->complete,
-							ADC_CONV_TIMEOUT);
-		if (!ret) {
-			pr_debug("Did not get completion timeout.\n");
-			ret = adc_poll_wait_eoc(adc, false);
-			if (ret < 0) {
-				pr_err("EOC bit not set\n");
-				return ret;
-			}
-		}
-	}
+	/* The interrupt may belong to the previous conversion, check for EOC. */
+	if (!adc->poll_eoc)
+		wait_for_completion_timeout(&adc->complete, ADC_CONV_TIMEOUT);
+
+	ret = adc_poll_wait_eoc(adc, adc->poll_eoc);
+	if (ret < 0)
+		pr_err("EOC bit not set\n");
 
 	return ret;
 }
