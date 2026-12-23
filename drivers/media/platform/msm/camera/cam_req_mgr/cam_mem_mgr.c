@@ -19,6 +19,7 @@
 #include <asm/cacheflush.h>
 #include <linux/ion_kernel.h>
 #include <linux/dma-buf.h>
+#include <linux/file.h>
 
 #include "cam_req_mgr_util.h"
 #include "cam_mem_mgr.h"
@@ -474,14 +475,9 @@ static int cam_mem_util_get_dma_buf_fd(size_t len,
 	*buf = ion_alloc(len, heap_id_mask, flags);
 	if (IS_ERR_OR_NULL(*buf))
 		return -ENOMEM;
-	/*
-	 * increment the ref count so that ref count becomes 2 here
-	 * when we close fd, refcount becomes 1 and when we do
-	 * dmap_put_buf, ref count becomes 0 and memory will be freed.
-	 */
-	get_dma_buf(*buf);
 
-	*fd = dma_buf_fd(*buf, O_CLOEXEC);
+	/* Mappings are looked up by the fd, the caller installs it at the end */
+	*fd = get_unused_fd_flags(O_CLOEXEC);
 	if (*fd < 0) {
 		CAM_ERR(CAM_MEM, "get fd fail, *fd=%d", *fd);
 		rc = -EINVAL;
@@ -578,6 +574,21 @@ static int cam_mem_util_check_map_flags(struct cam_mem_mgr_map_cmd *cmd)
 	return 0;
 }
 
+static void cam_mem_util_unmap_hdls(uint32_t flags,
+	int32_t *mmu_hdls,
+	int32_t num_hdls,
+	int fd,
+	enum cam_smmu_region_id region)
+{
+	while (--num_hdls >= 0) {
+		if (flags & CAM_MEM_FLAG_PROTECTED_MODE)
+			cam_smmu_unmap_stage2_iova(mmu_hdls[num_hdls], fd);
+		else
+			cam_smmu_unmap_user_iova(mmu_hdls[num_hdls], fd,
+				region);
+	}
+}
+
 static int cam_mem_util_map_hw_va(uint32_t flags,
 	int32_t *mmu_hdls,
 	int32_t num_hdls,
@@ -637,16 +648,8 @@ static int cam_mem_util_map_hw_va(uint32_t flags,
 
 	return rc;
 multi_map_fail:
-	if (flags & CAM_MEM_FLAG_PROTECTED_MODE)
-		for (--i; i > 0; i--)
-			cam_smmu_unmap_stage2_iova(mmu_hdls[i], fd);
-	else
-		for (--i; i > 0; i--)
-			cam_smmu_unmap_user_iova(mmu_hdls[i],
-				fd,
-				CAM_SMMU_REGION_IO);
+	cam_mem_util_unmap_hdls(flags, mmu_hdls, i, fd, region);
 	return rc;
-
 }
 
 int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
@@ -655,6 +658,8 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
 	int32_t idx;
 	struct dma_buf *dmabuf = NULL;
 	int fd = -1;
+	int32_t mapped_hdls = 0;
+	enum cam_smmu_region_id region = CAM_SMMU_REGION_IO;
 	dma_addr_t hw_vaddr = 0;
 	size_t len;
 	uintptr_t kvaddr = 0;
@@ -698,13 +703,6 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
 	if ((cmd->flags & CAM_MEM_FLAG_HW_READ_WRITE) ||
 		(cmd->flags & CAM_MEM_FLAG_HW_SHARED_ACCESS) ||
 		(cmd->flags & CAM_MEM_FLAG_PROTECTED_MODE)) {
-
-		enum cam_smmu_region_id region;
-
-		if (cmd->flags & CAM_MEM_FLAG_HW_READ_WRITE)
-			region = CAM_SMMU_REGION_IO;
-
-
 		if (cmd->flags & CAM_MEM_FLAG_HW_SHARED_ACCESS)
 			region = CAM_SMMU_REGION_SHARED;
 
@@ -726,6 +724,7 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
 				cmd->flags, fd, region, cmd->num_hdl, rc);
 			goto map_hw_fail;
 		}
+		mapped_hdls = cmd->num_hdl;
 	}
 
 	mutex_lock(&tbl.bufq[idx].q_lock);
@@ -756,8 +755,12 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
 	mutex_unlock(&tbl.bufq[idx].q_lock);
 
 	cmd->out.buf_handle = tbl.bufq[idx].buf_handle;
-	cmd->out.fd = tbl.bufq[idx].fd;
+	cmd->out.fd = fd;
 	cmd->out.vaddr = 0;
+
+	/* One reference goes with the fd, the other one stays in the table */
+	get_dma_buf(dmabuf);
+	fd_install(fd, dmabuf->file);
 
 	CAM_DBG(CAM_MEM,
 		"fd=%d, flags=0x%x, num_hdl=%d, idx=%d, buf handle=%x, len=%zu",
@@ -767,10 +770,15 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
 	return rc;
 
 map_kernel_fail:
+	tbl.bufq[idx].buf_handle = -1;
+	tbl.bufq[idx].flags = 0;
 	mutex_unlock(&tbl.bufq[idx].q_lock);
+	cam_mem_util_unmap_hdls(cmd->flags, cmd->mmu_hdls, mapped_hdls, fd,
+		region);
 map_hw_fail:
 	cam_mem_put_slot(idx);
 slot_fail:
+	put_unused_fd(fd);
 	dma_buf_put(dmabuf);
 	return rc;
 }
@@ -834,7 +842,7 @@ int cam_mem_mgr_map(struct cam_mem_mgr_map_cmd *cmd)
 	idx = cam_mem_get_slot();
 	if (idx < 0) {
 		rc = -ENOMEM;
-		goto map_fail;
+		goto slot_fail;
 	}
 
 	mutex_lock(&tbl.bufq[idx].q_lock);
@@ -869,6 +877,11 @@ int cam_mem_mgr_map(struct cam_mem_mgr_map_cmd *cmd)
 
 	return rc;
 
+slot_fail:
+	if (cmd->flags &
+		(CAM_MEM_FLAG_HW_READ_WRITE | CAM_MEM_FLAG_PROTECTED_MODE))
+		cam_mem_util_unmap_hdls(cmd->flags, cmd->mmu_hdls,
+			cmd->num_hdl, cmd->fd, CAM_SMMU_REGION_IO);
 map_fail:
 	dma_buf_put(dmabuf);
 	return rc;
